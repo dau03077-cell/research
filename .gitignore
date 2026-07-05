@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
+
+# Datasets / generated data (do NOT commit)
+data/cifar-10-batches-py/
+data/cifar-100-python/
+data/trigger_multi/
+data/multi_trigger_set/
+*.tar.gz
+*.zip
+*.rar
+
+# Training outputs (do NOT commit)
+checkpoint/
+checkpoints/
+log/
+logs/
+results/
+
+# Model weights (do NOT commit)
+*.t7
+*.pt
+*.pth
+*.ckpt
+
+# Summary files (re-generated each run)
+*.csv
+*.json
