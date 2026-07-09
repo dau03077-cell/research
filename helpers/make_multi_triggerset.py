@@ -20,8 +20,11 @@ labels file living in the identity directory)::
     <out_dir>/<id_prefix><k>/pics/0000.png ... 0099.png   # identity k's triggers
     <out_dir>/<id_prefix><k>/labels.txt                    # one label per image
 
-Label mapping (simple baseline scheme):
-    identity k  ->  target class k        (ID0->0, ID1->1, ID2->2, ...)
+Label mapping (--label_scheme):
+    identity : identity k -> class k        (needs K <= num_classes)
+    modulo   : identity k -> class k % num_classes
+              (lets K exceed num_classes so identities share classes, creating
+               the watermark-collision / tracing-ambiguity scenario)
 
 The default ``id_prefix`` is ``id_`` so the directories are ``id_0, id_1, id_2``,
 which is exactly what ``train_multi.py`` looks for (``id_%d``). This means the
@@ -92,6 +95,17 @@ def main():
     parser.add_argument('--out_dir', default='./data/trigger_multi',
                         help='output root that will hold id_0..id_{K-1} '
                              '(default matches train_multi.py --wm_root)')
+    # --- label scheme (controls how identity -> target class is assigned) ---
+    parser.add_argument('--label_scheme', default='identity',
+                        choices=['identity', 'modulo'],
+                        help="how to map an identity to a target class. "
+                             "'identity': label = identity_id (requires K <= "
+                             "num_classes). 'modulo': label = identity_id %% "
+                             "num_classes (lets K exceed num_classes, so several "
+                             "identities share a class -> collision scenario).")
+    parser.add_argument('--num_classes', type=int, default=10,
+                        help='number of dataset classes (default 10 for CIFAR-10); '
+                             'used by both label schemes')
     # --- low-key extras with safe defaults ---
     parser.add_argument('--id_prefix', default='id_',
                         help="identity folder prefix; default 'id_' produces "
@@ -114,12 +128,27 @@ def main():
 
     K = args.num_identities
     N = args.triggers_per_identity
+    C = args.num_classes
     if K < 1:
         raise ValueError('num_identities must be >= 1')
     if N < 2:
         # np.loadtxt in getwmloader returns a 0-d array for a single line, which
         # then fails on integer indexing. Require >= 2 images per identity.
         raise ValueError('triggers_per_identity must be >= 2 (got %d)' % N)
+    if C < 1:
+        raise ValueError('num_classes must be >= 1')
+
+    # Resolve the target class for every identity according to the label scheme.
+    if args.label_scheme == 'identity':
+        if K > C:
+            raise ValueError(
+                'label_scheme "identity" needs num_identities (%d) <= '
+                'num_classes (%d), otherwise identity %d has no distinct class. '
+                'Re-run with --label_scheme modulo to let identities share '
+                'classes.' % (K, C, C))
+        target_of = [k for k in range(K)]
+    else:  # modulo
+        target_of = [k % C for k in range(K)]
 
     size = args.img_size
     ext = args.img_ext.lstrip('.')
@@ -131,7 +160,11 @@ def main():
     print('  total images          : %d' % (K * N))
     print('  image size            : %dx%d' % (size, size))
     print('  output root           : %s' % os.path.abspath(args.out_dir))
-    print('  label scheme          : identity k -> class k')
+    print('  label scheme          : %s' % args.label_scheme)
+    print('  num classes           : %d' % C)
+    print('  identity -> class map :')
+    for k in range(K):
+        print('    %s%d -> class %d' % (args.id_prefix, k, target_of[k]))
 
     seen_hashes = set()   # guarantees global uniqueness across ALL identities
     salt = 0              # ensures a distinct RNG stream per generated image
@@ -148,7 +181,7 @@ def main():
             if os.path.isfile(op):
                 os.remove(op)
 
-        target_class = k
+        target_class = target_of[k]
         for i in range(N):
             # draw a fresh, unique image (retry only on the ~never content clash)
             while True:
