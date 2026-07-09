@@ -70,19 +70,37 @@ with open(confgfile, 'w') as f:
 trainloader, testloader, n_classes = getdataloader(
     args.dataset, args.train_db_path, args.test_db_path, args.batch_size)
 
-# Each identity k -> its own trigger dir data/trigger_multi/id_k/ and target class c_k = k.
+# Each identity k -> its own trigger dir data/trigger_multi/id_k/.
+# NOTE: K may exceed n_classes (e.g. K=20 on CIFAR-10). In that case several
+# identities share a target class (modulo scheme). We therefore do NOT assume
+# target class == k; instead we read each identity's actual target class from
+# its labels.txt (loaded into wmloader.dataset.imgs by getwmloader).
 K = args.num_identities
-assert K <= n_classes, 'num_identities (%d) must be <= n_classes (%d)' % (K, n_classes)
-target_classes = list(range(K))
 
 wmloaders = []
+target_classes = []
 for k in range(K):
     wm_path = os.path.join(args.wm_root, 'id_%d' % k)
     assert os.path.isdir(wm_path), (
         'Missing trigger dir %s. Run: python helpers/make_multi_triggerset.py '
         '--num_identities %d first.' % (wm_path, K))
     print('Loading watermark images for identity %d from %s' % (k, wm_path))
-    wmloaders.append(getwmloader(wm_path, args.wm_batch_size, args.wm_lbl))
+    wmloader = getwmloader(wm_path, args.wm_batch_size, args.wm_lbl)
+    wmloaders.append(wmloader)
+
+    # Derive this identity's target class from its (already label-overridden)
+    # samples and validate that every label is a legal class in [0, n_classes-1].
+    labels = [int(lbl) for _, lbl in wmloader.dataset.imgs]
+    assert labels, 'identity %d (%s) has no trigger images' % (k, wm_path)
+    for lbl in labels:
+        if lbl < 0 or lbl >= n_classes:
+            raise ValueError(
+                'identity %d has illegal label %d in %s; labels must be in '
+                '[0, %d]. Regenerate the trigger set with a valid --num_classes.'
+                % (k, lbl, os.path.join(wm_path, args.wm_lbl), n_classes - 1))
+    target_classes.append(labels[0])
+
+print('Target class per identity: %s' % target_classes)
 
 # ---- model ----
 print('==> Building model..')
@@ -169,6 +187,92 @@ def dump_summary(history):
     print('Summary written to %s , %s , %s' % (json_path, csv_path, txt_path))
 
 
+def dump_report(history):
+    """Write a concise, report-ready summary (results/report_<runname>.txt).
+
+    This is purely a presentation layer on top of the metrics already computed
+    in `history`; it does not touch the model, training, or metric computation,
+    and the detailed json/csv/txt summaries are still written by dump_summary().
+    """
+    report_path = os.path.join(args.results_dir, 'report_' + str(args.runname) + '.txt')
+    if not history:
+        return report_path
+
+    last = history[-1]
+    trained = [m for m in history if m['epoch'] >= 0]
+    epochs_run = len(trained)
+
+    wsr_per_id = ', '.join('ID%d=%.4f' % (k, last['wsr_per_id'][k]) for k in range(K))
+
+    # actual number of trigger images per identity (from the loaded datasets),
+    # not the per-batch wm_batch_size
+    try:
+        triggers_per_id = len(wmloaders[0].dataset)
+    except Exception:
+        triggers_per_id = 'n/a'
+
+    # short automatic conclusion based on the final metrics.
+    # This is presentation only: no metric is (re)computed here, we only phrase
+    # the already-computed numbers. A 1-epoch run is treated as a smoke test and
+    # deliberately avoids drawing a real conclusion.
+    wsr_min = last['wsr_min']
+    wsr_mean = last['wsr_mean']
+    cross_act = last['cross_activation_rate']
+    trace_acc = last['identity_tracing_acc']
+
+    if epochs_run <= 1:
+        conclusion = ('This smoke test verifies the pipeline and report '
+                      'generation; final conclusions require full training.')
+    else:
+        # main statement about embedding reliability
+        if wsr_min >= 0.95 and cross_act <= 0.05:
+            parts = ['All identities are reliably embedded with negligible '
+                     'cross activation.']
+        elif wsr_min < 0.95:
+            parts = ['Some identities are successfully embedded (WSR_mean=%.4f), '
+                     'but the weakest identity remains unreliable '
+                     '(WSR_min=%.4f).' % (wsr_mean, wsr_min)]
+        else:
+            parts = ['All identities meet the WSR threshold (WSR_min=%.4f).'
+                     % wsr_min]
+
+        # additional warnings that must be surfaced when present
+        if cross_act > 0.1:
+            parts.append('Cross activation is non-negligible / high (%.4f).'
+                         % cross_act)
+        if trace_acc < 0.8:
+            parts.append('Identity tracing is unreliable (%.4f).' % trace_acc)
+
+        conclusion = ' '.join(parts)
+
+    lines = [
+        '==================== Multi-Watermark Experiment Report ====================',
+        'Experiment name       : %s' % args.runname,
+        'Dataset               : %s' % args.dataset,
+        'Model                 : ResNet18',
+        'Method                : Multi-identity backdoor watermark (WatermarkNN baseline)',
+        'K (identities)        : %d' % K,
+        'Triggers per identity : %s' % triggers_per_id,
+        'Epochs                : %d' % epochs_run,
+        'LR                    : %g' % args.lr,
+        '---------------------------------------------------------------------------',
+        'Final Clean Acc       : %.2f%%' % last['clean_acc'],
+        'WSR per identity      : %s' % wsr_per_id,
+        'WSR_mean              : %.4f' % last['wsr_mean'],
+        'WSR_min               : %.4f' % last['wsr_min'],
+        'WSR_std               : %.4f' % last['wsr_std'],
+        'Cross Activation      : %.4f' % last['cross_activation_rate'],
+        'Identity Tracing Acc  : %.4f' % last['identity_tracing_acc'],
+        '---------------------------------------------------------------------------',
+        'Conclusion            : %s' % conclusion,
+        '===========================================================================',
+    ]
+    with open(report_path, 'w') as f:
+        f.write('\n'.join(lines) + '\n')
+    print('Report written to %s' % report_path)
+    return report_path
+
+
 # ---- baseline (epoch -1): metrics before any watermark training ----
 history = []
 print('WM acc before training:')
@@ -197,3 +301,4 @@ for epoch in range(args.max_epochs):
 
 print('Done. Final summary:')
 dump_summary(history)
+dump_report(history)
