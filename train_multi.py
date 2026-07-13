@@ -124,10 +124,11 @@ def evaluate_and_record(epoch, clean_acc, history):
     m['clean_acc'] = clean_acc
 
     # console
+    _id_trace_str = ('%.3f' % m['identity_tracing_acc']) if m['identity_tracing_acc'] is not None else 'N/A'
     print('[epoch %d] clean_acc=%.3f  WSR_mean=%.3f  WSR_min=%.3f  WSR_std=%.3f  '
-          'cross_act=%.3f  id_trace=%.3f'
+          'cross_act=%.3f  id_trace=%s'
           % (epoch, clean_acc, m['wsr_mean'], m['wsr_min'], m['wsr_std'],
-             m['cross_activation_rate'], m['identity_tracing_acc']))
+             m['cross_activation_rate'], _id_trace_str))
     for k in range(K):
         print('    WSR_ID%d=%.3f' % (k, m['wsr_per_id'][k]))
 
@@ -140,7 +141,12 @@ def evaluate_and_record(epoch, clean_acc, history):
         f.write('WSR_mean: %.4f\nWSR_min: %.4f\nWSR_std: %.4f\n'
                 % (m['wsr_mean'], m['wsr_min'], m['wsr_std']))
         f.write('cross_activation_rate: %.4f\n' % m['cross_activation_rate'])
-        f.write('identity_tracing_acc: %.4f\n' % m['identity_tracing_acc'])
+        _it = m['identity_tracing_acc']
+        f.write('identity_tracing_acc: %s\n' % (
+            '%.4f' % _it if _it is not None else 'N/A (shared targets)'))
+        if m.get('target_collision'):
+            f.write('target_collision: True | collision_groups: %s\n'
+                    % m.get('collision_groups', {}))
 
     history.append(m)
     return m
@@ -165,7 +171,8 @@ def dump_summary(history):
         for m in history:
             row = [m['epoch'], m['clean_acc']] + [m['wsr_per_id'][k] for k in range(K)] + \
                   [m['wsr_mean'], m['wsr_min'], m['wsr_std'],
-                   m['cross_activation_rate'], m['identity_tracing_acc']]
+                   m['cross_activation_rate'],
+                   m['identity_tracing_acc'] if m['identity_tracing_acc'] is not None else '']
             w.writerow(row)
 
     if history:
@@ -183,7 +190,12 @@ def dump_summary(history):
             f.write('  WSR_mean: %.4f\n  WSR_min: %.4f\n  WSR_std: %.4f\n'
                     % (last['wsr_mean'], last['wsr_min'], last['wsr_std']))
             f.write('  cross_activation_rate: %.4f\n' % last['cross_activation_rate'])
-            f.write('  identity_tracing_acc: %.4f\n' % last['identity_tracing_acc'])
+            _it = last['identity_tracing_acc']
+            f.write('  identity_tracing_acc: %s\n' % (
+                '%.4f' % _it if _it is not None else 'N/A (shared targets)'))
+            if last.get('target_collision'):
+                f.write('  target_collision: True | collision_groups: %s\n'
+                        % last.get('collision_groups', {}))
     print('Summary written to %s , %s , %s' % (json_path, csv_path, txt_path))
 
 
@@ -219,12 +231,35 @@ def dump_report(history):
     wsr_mean = last['wsr_mean']
     cross_act = last['cross_activation_rate']
     trace_acc = last['identity_tracing_acc']
+    shared = last.get('tracing_ambiguous', False)
+    coll_groups = last.get('collision_groups', {})
 
     if epochs_run <= 1:
         conclusion = ('This smoke test verifies the pipeline and report '
                       'generation; final conclusions require full training.')
+    elif shared:
+        # Shared-target scenario: tracing from class labels is structurally impossible.
+        # Do NOT characterise the outcome as model failure or cross-activation problem.
+        if wsr_min >= 0.95:
+            embed_stmt = ('All identities are reliably embedded '
+                          '(WSR_min=%.4f, WSR_mean=%.4f).' % (wsr_min, wsr_mean))
+        elif wsr_min < 0.95:
+            embed_stmt = ('Some identities are successfully embedded '
+                          '(WSR_mean=%.4f), but the weakest is unreliable '
+                          '(WSR_min=%.4f).' % (wsr_mean, wsr_min))
+        else:
+            embed_stmt = ('Identities embedded with WSR_min=%.4f.' % wsr_min)
+        conclusion = (
+            '%s '
+            'NOTE: label-only identity tracing is structurally ambiguous -- '
+            '%d identities share %d target classes, so predicting the correct '
+            'class does not uniquely identify the owner. '
+            'Cross-activation (%.4f) reflects leakage to DIFFERENT target '
+            'classes only (co-class identities excluded).'
+            % (embed_stmt, len(target_classes), len(set(target_classes)), cross_act)
+        )
     else:
-        # main statement about embedding reliability
+        # Non-shared scenario: standard conclusion rules.
         if wsr_min >= 0.95 and cross_act <= 0.05:
             parts = ['All identities are reliably embedded with negligible '
                      'cross activation.']
@@ -235,15 +270,31 @@ def dump_report(history):
         else:
             parts = ['All identities meet the WSR threshold (WSR_min=%.4f).'
                      % wsr_min]
-
-        # additional warnings that must be surfaced when present
         if cross_act > 0.1:
             parts.append('Cross activation is non-negligible / high (%.4f).'
                          % cross_act)
-        if trace_acc < 0.8:
+        if trace_acc is not None and trace_acc < 0.8:
             parts.append('Identity tracing is unreliable (%.4f).' % trace_acc)
-
         conclusion = ' '.join(parts)
+
+    # Format identity-tracing line and optional collision block
+    if trace_acc is not None:
+        trace_line = 'Identity Tracing Acc  : %.4f' % trace_acc
+    else:
+        trace_line = ('Identity Tracing Acc  : N/A '
+                      '(not identifiable from class labels: shared targets)')
+    collision_lines = []
+    if shared:
+        n_ids = len(target_classes)
+        n_cls = len(set(target_classes))
+        collision_lines = [
+            'Target-label collision: %d identities -> %d classes '
+            '(%d identities share each class on average)' % (
+                n_ids, n_cls, n_ids // n_cls if n_cls else 0),
+            'Collision detail      : %s' % (
+                ', '.join('class %d: IDs %s' % (c, ids)
+                          for c, ids in sorted(coll_groups.items()))),
+        ]
 
     lines = [
         '==================== Multi-Watermark Experiment Report ====================',
@@ -262,7 +313,8 @@ def dump_report(history):
         'WSR_min               : %.4f' % last['wsr_min'],
         'WSR_std               : %.4f' % last['wsr_std'],
         'Cross Activation      : %.4f' % last['cross_activation_rate'],
-        'Identity Tracing Acc  : %.4f' % last['identity_tracing_acc'],
+        trace_line,
+    ] + collision_lines + [
         '---------------------------------------------------------------------------',
         'Conclusion            : %s' % conclusion,
         '===========================================================================',

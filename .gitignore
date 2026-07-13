@@ -31,3 +31,6 @@ results/
 # Summary files (re-generated each run)
 *.csv
 *.json
+
+# Experiment artifacts (results / logs from AutoDL runs, not source)
+artifacts/
