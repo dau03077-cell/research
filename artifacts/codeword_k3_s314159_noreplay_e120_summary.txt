@@ -1,0 +1,33 @@
+Experiment: codeword_k3_s314159_noreplay_e120
+Method: Sequential codeword / no-replay
+Dataset: CIFAR-10
+Model: ResNet18
+Stages: 3
+Epochs per stage: 120
+Learning rate: 0.0001
+Watermark budget: 1000
+Train mode: mixed_fixed_budget + freeze_bn_stats + no_replay
+Seed: 314159
+
+Clean Accuracy:
+M0: 92.62%
+Stage 1: 92.70% (+0.08 pp)
+Stage 2: 92.88% (+0.26 pp)
+Stage 3: 92.84% (+0.22 pp)
+
+Query Codeword WSR:
+Stage 1: id_0=100.00%; id_1=18.75%; id_2=31.25%
+Stage 2: id_0=50.00%; id_1=100.00%; id_2=12.50%
+Stage 3: id_0=18.75%; id_1=31.25%; id_2=100.00%
+
+Prefix Match:
+Stage 1: Accepted, id_0 recovered
+Stage 2: Rejected, id_0 forgotten; id_1 recovered
+Stage 3: Rejected, id_0 and id_1 forgotten; id_2 recovered
+
+Decoy Diagnostic: 100.00% distance acceptance; 0.00% valid attribution; 20 decoys
+Pilot diagnostic only; not final FPR
+
+Conclusion: No-replay baseline shows sequential codeword forgetting.
+Status: diagnostic baseline
+Code provenance: Retrospective unavailable
