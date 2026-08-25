@@ -96,10 +96,17 @@ def getwmloader(wm_path, batch_size, labels_path):
         wm_path,
         transform_wm)
     img_nlbl = []
-    wm_targets = np.loadtxt(os.path.join(wm_path, labels_path))
+    wm_targets = np.atleast_1d(np.loadtxt(os.path.join(wm_path, labels_path))).astype(int)
+    if len(wm_targets) != len(wmset.imgs):
+        raise ValueError(
+            'Watermark label count (%d) does not match image count (%d) in %s.'
+            % (len(wm_targets), len(wmset.imgs), wm_path))
     for idx, (path, target) in enumerate(wmset.imgs):
         img_nlbl.append((path, int(wm_targets[idx])))
     wmset.imgs = img_nlbl
+    # Keep the exact labels.txt mapping available for lineage diagnostics.
+    wmset.wm_targets = wm_targets.tolist()
+    wmset.wm_labels_path = os.path.join(wm_path, labels_path)
 
     wmloader = torch.utils.data.DataLoader(
         wmset, batch_size=batch_size, shuffle=True,

@@ -1,8 +1,8 @@
-"""Create a read-only provenance archive for a codeword experiment.
+"""Create a compact text summary for a codeword experiment.
 
-The script hashes and parses supplied metadata/results only.  It never loads a
-checkpoint as a model, reads trigger images, or starts training.  Existing
-artifact roots are rejected to make historical archives immutable.
+The script parses supplied metadata/results only.  It never loads a checkpoint
+as a model, reads trigger images, or starts training.  Existing summaries are
+rejected to keep historical reports immutable.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ def _find_values(value: Any, keys: set[str]) -> list[str]:
     found: list[str] = []
     if isinstance(value, Mapping):
         for key, item in value.items():
-            if key in keys and isinstance(item, (str, int)):
+            if key in keys and isinstance(item, (str, int, float)):
                 found.append(str(item))
             found.extend(_find_values(item, keys))
     elif isinstance(value, list):
@@ -72,17 +72,17 @@ def _resolve_contract_value(
             normalized_sources[source] = normalized
     recorded = {value for values in normalized_sources.values() for value in values}
     if len(recorded) > 1:
-        raise ValueError("conflicting %s values between checkpoint and ledger" % name)
+        raise ValueError("metadata conflicts for %s" % name)
     cli = normalizer(cli_value) if cli_value is not None else None
     if recorded and cli is not None and next(iter(recorded)) != cli:
-        raise ValueError("CLI %s conflicts with checkpoint/ledger metadata" % name)
+        raise ValueError("CLI %s conflicts with recorded metadata" % name)
     if recorded:
         value = next(iter(recorded))
-        source = ",".join(source for source in ("checkpoint", "ledger")
+        source = ",".join(source for source in ("checkpoint", "ledger", "evaluation")
                             if source in normalized_sources)
         return value, source
     if cli is None:
-        raise ValueError("%s is missing from checkpoint/ledger; pass --%s" % (
+        raise ValueError("%s is missing from evaluation/metadata; pass --%s" % (
             name, name.replace("_", "-")))
     return cli, "cli_assertion"
 
@@ -93,11 +93,12 @@ def _resolve_training_contract(
     replay_mode: str | None,
 ) -> dict[str, Any]:
     source_values: dict[str, dict[str, list[Any]]] = {
-        "wm_budget": {"checkpoint": [], "ledger": []},
-        "replay_mode": {"checkpoint": [], "ledger": []},
+        "wm_budget": {"checkpoint": [], "ledger": [], "evaluation": []},
+        "replay_mode": {"checkpoint": [], "ledger": [], "evaluation": []},
     }
     for item in stages:
-        for source, key in (("checkpoint", "checkpoint"), ("ledger", "ledger")):
+        for source, key in (("checkpoint", "checkpoint"), ("ledger", "ledger"),
+                            ("evaluation", "evaluation")):
             metadata = _read_optional_metadata(item[key])
             source_values["wm_budget"][source].extend(
                 _find_values(metadata, {"wm_budget", "wm_budget_per_epoch"})
@@ -136,10 +137,13 @@ def _stage_result(stage: int, evaluation_path: Path) -> dict[str, Any]:
     data = _read_json(evaluation_path)
     candidates = []
     for row in data.get("candidate_results", []):
+        wsr = row.get("symbol_accuracy")
+        if wsr is None:
+            wsr = row.get("query_wsr", row.get("query_codeword_wsr", row.get("wsr")))
         candidates.append({
             "identity": row.get("identity"),
             "stage": row.get("stage", stage),
-            "symbol_accuracy": row.get("symbol_accuracy"),
+            "symbol_accuracy": wsr,
             "hamming_distance": row.get("hamming_distance"),
             "exact_codeword_match": row.get("exact_codeword_match"),
             "valid_attribution": row.get("valid_attribution"),
@@ -209,13 +213,31 @@ def build_archive(
     architecture: str = "ResNet18",
     wm_budget: int | None = None,
     replay_mode: str | None = None,
+    epochs_per_stage: int | None = None,
+    learning_rate: float | None = None,
+    seed: int | None = None,
+    train_mode: str | None = None,
 ) -> dict[str, Any]:
     """Build an immutable archive and return its provenance object."""
     if not experiment_id or Path(experiment_id).name != experiment_id:
         raise ValueError("experiment-id must be a simple directory-safe name")
-    root = Path(output_root).resolve() / (experiment_id + "_artifacts")
-    if root.exists():
-        raise FileExistsError("refusing to overwrite existing artifact root: %s" % root)
+    required = {
+        "epochs_per_stage": epochs_per_stage,
+        "learning_rate": learning_rate,
+        "seed": seed,
+        "train_mode": train_mode,
+        "samples_per_position": samples_per_position,
+    }
+    missing = [name.replace("_", "-") for name, value in required.items()
+               if value is None or (isinstance(value, str) and not value.strip())]
+    if missing:
+        raise ValueError("missing required archive parameter(s): %s" % ", ".join(missing))
+    if int(epochs_per_stage) <= 0 or float(learning_rate) <= 0 or int(samples_per_position) <= 0:
+        raise ValueError("epochs-per-stage, learning-rate, and samples-per-position must be positive")
+    root = Path(output_root).resolve()
+    summary_txt_path = root / (experiment_id + "_summary.txt")
+    if summary_txt_path.exists():
+        raise FileExistsError("refusing to overwrite existing summary: %s" % summary_txt_path)
     manifest = Path(manifest_path).resolve()
     m0 = Path(m0_checkpoint).resolve()
     stages = _parse_stage_specs(stage_specs)
@@ -242,6 +264,7 @@ def build_archive(
         "historical_recorded:" + source_git_values[0]
         if source_git_values else "retrospective_unavailable"
     )
+    samples_value = int(samples_per_position)
     files = [{
         "role": "manifest",
         "path": str(manifest),
@@ -278,7 +301,11 @@ def build_archive(
             "architecture": architecture,
             "q": q,
             "length": length,
-            "samples_per_position": samples_per_position,
+            "samples_per_position": samples_value,
+            "epochs_per_stage": epochs_per_stage,
+            "learning_rate": learning_rate,
+            "seed": seed,
+            "train_mode": train_mode,
             "wm_budget": contract["wm_budget"],
             "wm_budget_source": contract["wm_budget_source"],
             "replay_mode": contract["replay_mode"],
@@ -291,16 +318,11 @@ def build_archive(
             "pilot_diagnostic_only": max((row["decoy_count"] for row in stage_results), default=0) <= 20,
         },
     }
-    summary = _render_summary_v2(provenance)
-    results_dir = root / "results"
-    results_dir.mkdir(parents=True)
-    summary_path = results_dir / (experiment_id + "_summary.md")
-    provenance_path = results_dir / (experiment_id + "_provenance.json")
-    summary_path.write_text(summary, encoding="utf-8")
-    provenance_path.write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n",
-                               encoding="utf-8")
-    return {"root": str(root), "summary": str(summary_path),
-            "provenance": str(provenance_path), "provenance_data": provenance}
+    summary = _render_summary_v3(provenance)
+    root.mkdir(parents=True, exist_ok=True)
+    summary_txt_path.write_text(summary, encoding="utf-8")
+    return {"root": str(root), "summary": str(summary_txt_path),
+            "summary_txt": str(summary_txt_path), "provenance_data": provenance}
 
 
 def _render_summary(provenance: Mapping[str, Any]) -> str:
@@ -435,6 +457,107 @@ def _render_summary_v2(provenance: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _render_summary_v3(provenance: Mapping[str, Any]) -> str:
+    """Render the deliberately small, human-readable archive report."""
+    config = provenance["configuration"]
+    rows = provenance["stage_results"]
+    replay_mode = provenance["replay_mode"]
+    method = ("Sequential codeword / no-replay"
+              if replay_mode == "none" else "Uniform replay")
+
+    def shown(value: Any) -> str:
+        return "-" if value is None else str(value)
+
+    def pct(value: Any) -> str:
+        return "-" if value is None else "%.2f%%" % (float(value) * 100.0)
+
+    def clean_pct(value: Any) -> str:
+        return "-" if value is None else "%.2f%%" % float(value)
+
+    lines = [
+        "Experiment: %s" % provenance["experiment_id"],
+        "Method: %s" % method,
+        "Dataset: %s" % config["dataset"],
+        "Model: %s" % config["architecture"],
+        "Stages: %s" % config["stage_count"],
+        "Epochs per stage: %s" % shown(config.get("epochs_per_stage")),
+        "Learning rate: %s" % shown(config.get("learning_rate")),
+        "Watermark budget: %s" % shown(provenance["wm_budget"]),
+        "Train mode: %s" % shown(config.get("train_mode")),
+        "Seed: %s" % shown(config.get("seed")),
+        "",
+        "Clean Accuracy:",
+        "M0: %s" % clean_pct(rows[0].get("clean_accuracy_m0") if rows else None),
+    ]
+    for row in rows:
+        delta = row.get("clean_accuracy_delta")
+        delta_text = "" if delta is None else " (%+.2f pp)" % float(delta)
+        lines.append("Stage %s: %s%s" % (
+            row["stage"], clean_pct(row.get("clean_accuracy_mt")), delta_text))
+    lines.extend([
+        "",
+        "Query Codeword WSR:",
+    ])
+    for row in rows:
+        values = "; ".join(
+            "%s=%s" % (shown(item.get("identity")), pct(item.get("symbol_accuracy")))
+            for item in row["candidates"]
+        ) or "-"
+        lines.append("Stage %s: %s" % (row["stage"], values))
+
+    lines.extend(["", "Prefix Match:"])
+    for row in rows:
+        # The legal prefix is reconstructed from candidate metadata, never from
+        # the evaluation's convenience ``current_identity`` field.
+        candidates = list(row["candidates"])
+        prefix = sorted(
+            (item for item in candidates
+             if int(item.get("stage", row["stage"])) <= int(row["stage"])),
+            key=lambda item: int(item.get("stage", row["stage"])),
+        )
+        if not prefix:
+            prefix = sorted(candidates, key=lambda item: str(item.get("identity")))
+        current_item = prefix[-1]
+        current = shown(current_item.get("identity"))
+        prior_items = prefix[:-1]
+        forgotten = [shown(item.get("identity")) for item in prior_items
+                     if item.get("exact_codeword_match") is not True]
+        chain_status = str(row.get("chain_status") or "").lower()
+        complete_prefix = row.get("complete_prefix_recovery_rate")
+        accepted_chain = chain_status in {"accepted", "complete", "ordered_recovery"}
+        accepted_prefix = complete_prefix is None or float(complete_prefix) >= 1.0
+        current_recovered = (
+            current_item.get("exact_codeword_match") is True
+            and current_item.get("valid_attribution") is True
+        )
+        if accepted_chain and accepted_prefix and current_recovered and not forgotten:
+            detail = "Accepted, %s recovered" % current
+        else:
+            if forgotten:
+                forgotten_text = " and ".join(forgotten)
+                detail = "Rejected, %s forgotten; %s recovered" % (forgotten_text, current)
+            else:
+                detail = "Rejected, %s rejected" % current
+        lines.append("Stage %s: %s" % (row["stage"], detail))
+
+    max_decoys = provenance["decoy_limit"]["maximum_decoys_observed"]
+    final_row = rows[-1] if rows else {}
+    lines.extend(["", "Decoy Diagnostic: %s distance acceptance; %s valid attribution; %s decoys" % (
+        pct(final_row.get("decoy_fpr")),
+        pct(final_row.get("decoy_valid_attribution_rate")),
+        max_decoys),
+                  "Pilot diagnostic only; not final FPR"])
+    conclusion = ("No-replay baseline shows sequential codeword forgetting."
+                  if replay_mode == "none" else
+                  "Evaluation metrics are archived for the supplied stages.")
+    status = "diagnostic baseline" if replay_mode == "none" else "archived experiment"
+    lines.extend(["", "Conclusion: " + conclusion, "Status: " + status,
+                  "Code provenance: " + ("Retrospective unavailable"
+                                          if provenance["source_git_provenance"] == "retrospective_unavailable"
+                                          else provenance["source_git_provenance"])])
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Archive codeword experiment metadata without training")
     parser.add_argument("--experiment-id", required=True)
@@ -442,7 +565,11 @@ def main() -> None:
     parser.add_argument("--m0-checkpoint", required=True)
     parser.add_argument("--stage", action="append", nargs=5, metavar=("STAGE", "CHECKPOINT", "LOG", "LEDGER", "EVALUATION"), required=True)
     parser.add_argument("--output-root", default="artifacts")
-    parser.add_argument("--samples-per-position", type=int)
+    parser.add_argument("--samples-per-position", type=int, required=True)
+    parser.add_argument("--epochs-per-stage", type=int, required=True)
+    parser.add_argument("--learning-rate", type=float, required=True)
+    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--train-mode", required=True)
     parser.add_argument("--dataset", default="CIFAR-10")
     parser.add_argument("--architecture", default="ResNet18")
     parser.add_argument("--wm-budget", type=int,
@@ -452,8 +579,11 @@ def main() -> None:
     args = parser.parse_args()
     result = build_archive(
         args.experiment_id, args.manifest, args.m0_checkpoint, args.stage,
-        args.output_root, args.samples_per_position, args.dataset,
-        args.architecture, args.wm_budget, args.replay_mode,
+        output_root=args.output_root, samples_per_position=args.samples_per_position,
+        dataset=args.dataset, architecture=args.architecture,
+        wm_budget=args.wm_budget, replay_mode=args.replay_mode,
+        epochs_per_stage=args.epochs_per_stage, learning_rate=args.learning_rate,
+        seed=args.seed, train_mode=args.train_mode,
     )
     print("Archive -> %s" % result["root"])
 
