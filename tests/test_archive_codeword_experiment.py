@@ -77,6 +77,7 @@ class TestCodewordArchive(unittest.TestCase):
                 "codeword_k3_s314159_noreplay_e120_v1",
                 str(manifest), str(m0), specs,
                 output_root=str(root), samples_per_position=200,
+                wm_budget=1000, replay_mode="none",
             )
             provenance = json.loads(Path(result["provenance"]).read_text(encoding="utf-8"))
             self.assertEqual(len(provenance["stage_results"]), 3)
@@ -85,9 +86,66 @@ class TestCodewordArchive(unittest.TestCase):
             m0_hash = hashlib.sha256(m0.read_bytes()).hexdigest()
             self.assertEqual(provenance["inputs"][1]["sha256"], m0_hash)
             summary = Path(result["summary"]).read_text(encoding="utf-8")
-            self.assertIn("灾难性遗忘基线", summary)
-            self.assertIn("stage 2：exact=id_1；遗忘=id_0", summary)
             self.assertIn("pilot diagnostic", summary)
+            self.assertIn("Sequential no-replay", summary)
+            self.assertIn("stage 2: exact=id_1; forgotten=id_0", summary)
+            self.assertNotIn("B=None", summary)
+
+    def test_legacy_inputs_without_contract_require_cli_assertions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, m0, specs = self._make_inputs(root)
+            with self.assertRaisesRegex(ValueError, "wm_budget"):
+                ARCHIVE.build_archive(
+                    "legacy_missing_contract", str(manifest), str(m0), specs,
+                    output_root=str(root),
+                )
+            result = ARCHIVE.build_archive(
+                "legacy_cli_contract", str(manifest), str(m0), specs,
+                output_root=str(root), samples_per_position=200,
+                wm_budget=1000, replay_mode="none",
+            )
+            provenance = json.loads(Path(result["provenance"]).read_text(encoding="utf-8"))
+            self.assertEqual(provenance["wm_budget"], 1000)
+            self.assertEqual(provenance["wm_budget_source"], "cli_assertion")
+            self.assertEqual(provenance["replay_mode"], "none")
+            self.assertEqual(provenance["replay_mode_source"], "cli_assertion")
+            self.assertNotIn(None, provenance["configuration"].values())
+
+    def test_checkpoint_ledger_and_cli_conflicts_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, m0, specs = self._make_inputs(root)
+            Path(specs[0][3]).write_text(json.dumps({"wm_budget": 900}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "conflicts"):
+                ARCHIVE.build_archive(
+                    "conflict", str(manifest), str(m0), specs,
+                    output_root=str(root), wm_budget=1000, replay_mode="none",
+                )
+
+    def test_uniform_metadata_is_recorded_without_cli(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, m0, specs = self._make_inputs(root)
+            for _stage, checkpoint, _log, ledger, evaluation in specs:
+                Path(checkpoint).write_text(json.dumps({
+                    "wm_budget": 1000, "replay_mode": "uniform",
+                }), encoding="utf-8")
+                Path(ledger).write_text(json.dumps({
+                    "wm_budget_per_epoch": 1000, "replay_mode": "uniform",
+                }), encoding="utf-8")
+                evaluation_data = json.loads(Path(evaluation).read_text(encoding="utf-8"))
+                evaluation_data["replay_mode"] = "uniform"
+                Path(evaluation).write_text(json.dumps(evaluation_data), encoding="utf-8")
+            result = ARCHIVE.build_archive(
+                "uniform_metadata", str(manifest), str(m0), specs,
+                output_root=str(root),
+            )
+            provenance = json.loads(Path(result["provenance"]).read_text(encoding="utf-8"))
+            self.assertEqual(provenance["replay_mode"], "uniform")
+            self.assertEqual(provenance["replay_mode_source"], "checkpoint,ledger")
+            self.assertEqual(provenance["wm_budget"], 1000)
+            self.assertIn("Uniform replay", Path(result["summary"]).read_text(encoding="utf-8"))
 
     def test_existing_artifact_root_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:

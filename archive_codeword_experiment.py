@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -48,6 +47,91 @@ def _find_values(value: Any, keys: set[str]) -> list[str]:
     return found
 
 
+def _read_optional_metadata(path: Path) -> Mapping[str, Any]:
+    """Read JSON metadata when available; never deserialize a checkpoint model."""
+    try:
+        data = _read_json(path)
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+        return {}
+    return data if isinstance(data, Mapping) else {}
+
+
+def _resolve_contract_value(
+    name: str,
+    source_values: Mapping[str, list[Any]],
+    cli_value: Any,
+    normalizer,
+) -> tuple[Any, str]:
+    """Resolve checkpoint/ledger metadata over an optional CLI assertion."""
+    normalized_sources: dict[str, list[Any]] = {}
+    for source, values in source_values.items():
+        normalized = [normalizer(value) for value in values]
+        if len(set(normalized)) > 1:
+            raise ValueError("conflicting %s values within %s metadata" % (name, source))
+        if normalized:
+            normalized_sources[source] = normalized
+    recorded = {value for values in normalized_sources.values() for value in values}
+    if len(recorded) > 1:
+        raise ValueError("conflicting %s values between checkpoint and ledger" % name)
+    cli = normalizer(cli_value) if cli_value is not None else None
+    if recorded and cli is not None and next(iter(recorded)) != cli:
+        raise ValueError("CLI %s conflicts with checkpoint/ledger metadata" % name)
+    if recorded:
+        value = next(iter(recorded))
+        source = ",".join(source for source in ("checkpoint", "ledger")
+                            if source in normalized_sources)
+        return value, source
+    if cli is None:
+        raise ValueError("%s is missing from checkpoint/ledger; pass --%s" % (
+            name, name.replace("_", "-")))
+    return cli, "cli_assertion"
+
+
+def _resolve_training_contract(
+    stages: list[dict[str, Any]],
+    wm_budget: int | None,
+    replay_mode: str | None,
+) -> dict[str, Any]:
+    source_values: dict[str, dict[str, list[Any]]] = {
+        "wm_budget": {"checkpoint": [], "ledger": []},
+        "replay_mode": {"checkpoint": [], "ledger": []},
+    }
+    for item in stages:
+        for source, key in (("checkpoint", "checkpoint"), ("ledger", "ledger")):
+            metadata = _read_optional_metadata(item[key])
+            source_values["wm_budget"][source].extend(
+                _find_values(metadata, {"wm_budget", "wm_budget_per_epoch"})
+            )
+            source_values["replay_mode"][source].extend(
+                _find_values(metadata, {"replay_mode"})
+            )
+
+    def normalize_budget(value: Any) -> int:
+        parsed = int(value)
+        if parsed <= 0:
+            raise ValueError("wm_budget must be a positive integer")
+        return parsed
+
+    def normalize_replay(value: Any) -> str:
+        parsed = str(value)
+        if parsed not in ("none", "uniform"):
+            raise ValueError("replay_mode must be 'none' or 'uniform'")
+        return parsed
+
+    budget, budget_source = _resolve_contract_value(
+        "wm_budget", source_values["wm_budget"], wm_budget, normalize_budget
+    )
+    mode, mode_source = _resolve_contract_value(
+        "replay_mode", source_values["replay_mode"], replay_mode, normalize_replay
+    )
+    return {
+        "wm_budget": budget,
+        "wm_budget_source": budget_source,
+        "replay_mode": mode,
+        "replay_mode_source": mode_source,
+    }
+
+
 def _stage_result(stage: int, evaluation_path: Path) -> dict[str, Any]:
     data = _read_json(evaluation_path)
     candidates = []
@@ -77,8 +161,8 @@ def _stage_result(stage: int, evaluation_path: Path) -> dict[str, Any]:
         "decoy_count": len(data.get("mt_decoy_results", [])),
         "decoy_fpr": data.get("decoy_fpr"),
         "decoy_valid_attribution_rate": data.get("decoy_valid_attribution_rate"),
-        "replay_mode": data.get("replay_mode", "none"),
-        "replay_used": data.get("replay_used", False),
+        "replay_mode": data.get("replay_mode"),
+        "replay_used": data.get("replay_used"),
         "active_identity_prefix": data.get("active_identity_prefix"),
         "wm_budget": data.get("wm_budget", data.get("wm_budget_per_epoch")),
     }
@@ -124,6 +208,7 @@ def build_archive(
     dataset: str = "CIFAR-10",
     architecture: str = "ResNet18",
     wm_budget: int | None = None,
+    replay_mode: str | None = None,
 ) -> dict[str, Any]:
     """Build an immutable archive and return its provenance object."""
     if not experiment_id or Path(experiment_id).name != experiment_id:
@@ -138,6 +223,12 @@ def build_archive(
 
     manifest_data = _read_json(manifest)
     stage_results = [_stage_result(item["stage"], item["evaluation"]) for item in stages]
+    contract = _resolve_training_contract(stages, wm_budget, replay_mode)
+    for row in stage_results:
+        if row.get("replay_mode") not in (None, contract["replay_mode"]):
+            raise ValueError("evaluation replay_mode conflicts with archive contract")
+        if row.get("wm_budget") is not None and int(row["wm_budget"]) != contract["wm_budget"]:
+            raise ValueError("evaluation wm_budget conflicts with archive contract")
     all_metadata = [manifest_data]
     for item in stages:
         for key in ("ledger", "evaluation"):
@@ -145,7 +236,7 @@ def build_archive(
     source_git_values = []
     for metadata in all_metadata:
         source_git_values.extend(_find_values(
-            metadata, {"source_git_sha", "source_git_commit", "git_sha", "git_commit"}
+            metadata, {"source_git_sha", "source_git_commit"}
         ))
     source_git_provenance = (
         "historical_recorded:" + source_git_values[0]
@@ -169,8 +260,6 @@ def build_archive(
     first = stage_results[0]
     q = first.get("q") or manifest_data.get("q")
     length = first.get("length") or manifest_data.get("length")
-    inferred_budget = next((row.get("wm_budget") for row in stage_results
-                            if row.get("wm_budget") is not None), None)
     provenance = {
         "experiment_id": experiment_id,
         "archive_kind": "codeword_experiment_retrospective_archive",
@@ -179,6 +268,10 @@ def build_archive(
         "manifest": str(manifest),
         "manifest_sha256": sha256_file(manifest),
         "m0_checkpoint": str(m0),
+        "wm_budget": contract["wm_budget"],
+        "wm_budget_source": contract["wm_budget_source"],
+        "replay_mode": contract["replay_mode"],
+        "replay_mode_source": contract["replay_mode_source"],
         "inputs": files,
         "configuration": {
             "dataset": dataset,
@@ -186,7 +279,10 @@ def build_archive(
             "q": q,
             "length": length,
             "samples_per_position": samples_per_position,
-            "wm_budget": wm_budget if wm_budget is not None else inferred_budget,
+            "wm_budget": contract["wm_budget"],
+            "wm_budget_source": contract["wm_budget_source"],
+            "replay_mode": contract["replay_mode"],
+            "replay_mode_source": contract["replay_mode_source"],
             "stage_count": len(stage_results),
         },
         "stage_results": stage_results,
@@ -195,7 +291,7 @@ def build_archive(
             "pilot_diagnostic_only": max((row["decoy_count"] for row in stage_results), default=0) <= 20,
         },
     }
-    summary = _render_summary(provenance)
+    summary = _render_summary_v2(provenance)
     results_dir = root / "results"
     results_dir.mkdir(parents=True)
     summary_path = results_dir / (experiment_id + "_summary.md")
@@ -272,6 +368,73 @@ def _render_summary(provenance: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _render_summary_v2(provenance: Mapping[str, Any]) -> str:
+    config = provenance["configuration"]
+    rows = provenance["stage_results"]
+    method = ("Sequential codeword / no-replay"
+              if provenance["replay_mode"] == "none" else "Uniform replay")
+    lines = [
+        "# Codeword experiment archive: %s" % provenance["experiment_id"], "",
+        "## \u4e2d\u6587\u5b9e\u9a8c\u5f52\u6863",
+        "\u672c\u62a5\u544a\u4ec5\u6839\u636e\u63d0\u4f9b\u7684 checkpoint/ledger/evaluation \u5143\u6570\u636e\u751f\u6210\uff0c\u4e0d\u4ee3\u8868\u672a\u8bb0\u5f55\u7684\u6e90\u7801\u7248\u672c\u3002",
+        "\u7edf\u4e00\u8bad\u7ec3\u9884\u7b97\uff1aB=%s\uff08\u6765\u6e90=%s\uff09\uff1breplay_mode=%s\uff08\u6765\u6e90=%s\uff09\u3002" % (
+            provenance["wm_budget"], provenance["wm_budget_source"],
+            provenance["replay_mode"], provenance["replay_mode_source"]), "",
+        "## Experiment purpose",
+        "Evaluate cumulative codeword recovery, forgetting, and clean accuracy.",
+        "", "## Method and configuration", "- Method: %s" % method,
+        "- Dataset/architecture: %s / %s" % (config["dataset"], config["architecture"]),
+        "- T=%s, q=%s, L=%s, B=%s (source=%s), replay_mode=%s (source=%s), samples-per-position=%s" % (
+            config["stage_count"], config["q"], config["length"],
+            provenance["wm_budget"], provenance["wm_budget_source"],
+            provenance["replay_mode"], provenance["replay_mode_source"],
+            config["samples_per_position"]), "",
+        "## Stage results",
+        "| stage | identity observations (symbol accuracy / Hamming) | exact | valid | chain | clean M0 -> Mt (delta pp) |",
+        "|---:|---|---|---|---|---|",
+    ]
+    for row in rows:
+        observations = "; ".join(
+            "%s %.3f / %s" % (item["identity"], item["symbol_accuracy"], item["hamming_distance"])
+            for item in row["candidates"]
+        ) or "none"
+        exact = ", ".join("%s=%s" % (item["identity"], item["exact_codeword_match"])
+                           for item in row["candidates"]) or "none"
+        valid = ", ".join("%s=%s" % (item["identity"], item["valid_attribution"])
+                          for item in row["candidates"]) or "none"
+        lines.append("| %s | %s | %s | %s | %s | %s -> %s (%s) |" % (
+            row["stage"], observations, exact, valid, row["chain_status"],
+            row["clean_accuracy_m0"], row["clean_accuracy_mt"],
+            row["clean_accuracy_delta"]))
+    lines.extend(["", "## Clean curve", "| stage | M0 | Mt | delta (pp) |", "|---:|---:|---:|---:|"])
+    for row in rows:
+        lines.append("| %s | %s | %s | %s |" % (
+            row["stage"], row["clean_accuracy_m0"], row["clean_accuracy_mt"],
+            row["clean_accuracy_delta"]))
+    lines.extend(["", "## Prefix and decoy limits",
+                  "- Ordered prefix claims use chain_status and complete_prefix_recovery_rate."])
+    if "noreplay" in provenance["experiment_id"].lower():
+        lines.append("- Sequential no-replay is a catastrophic-forgetting baseline.")
+        for row in rows:
+            exact_ids = [item["identity"] for item in row["candidates"] if item.get("exact_codeword_match")]
+            forgotten = [item["identity"] for item in row["candidates"]
+                         if not item.get("exact_codeword_match") and item.get("identity") != row.get("current_identity")]
+            lines.append("- stage %s: exact=%s; forgotten=%s; chain=%s." % (
+                row["stage"], ", ".join(exact_ids) or "none",
+                ", ".join(forgotten) or "none", row["chain_status"]))
+    max_decoys = provenance["decoy_limit"]["maximum_decoys_observed"]
+    lines.append("- Decoys observed: %d; %s. Do not interpret this as final FPR." % (
+        max_decoys, "pilot diagnostic only" if max_decoys <= 20 else "recorded sample"))
+    lines.extend(["", "## Conclusions and boundaries",
+                  "- Claimable: hashes and metrics recorded by the supplied inputs.",
+                  "- Not claimable: exact historical source reproduction without a recorded Git SHA.",
+                  "- source_git_provenance: `%s`" % provenance["source_git_provenance"],
+                  "", "## Inputs and SHA-256", "| role | path | sha256 |", "|---|---|---|"])
+    for item in provenance["inputs"]:
+        lines.append("| %s | `%s` | `%s` |" % (item["role"], item["path"], item["sha256"]))
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Archive codeword experiment metadata without training")
     parser.add_argument("--experiment-id", required=True)
@@ -282,12 +445,15 @@ def main() -> None:
     parser.add_argument("--samples-per-position", type=int)
     parser.add_argument("--dataset", default="CIFAR-10")
     parser.add_argument("--architecture", default="ResNet18")
-    parser.add_argument("--wm-budget", type=int)
+    parser.add_argument("--wm-budget", type=int,
+                        help="explicit positive budget assertion when metadata is absent")
+    parser.add_argument("--replay-mode", choices=["none", "uniform"],
+                        help="explicit replay assertion when metadata is absent")
     args = parser.parse_args()
     result = build_archive(
         args.experiment_id, args.manifest, args.m0_checkpoint, args.stage,
         args.output_root, args.samples_per_position, args.dataset,
-        args.architecture, args.wm_budget,
+        args.architecture, args.wm_budget, args.replay_mode,
     )
     print("Archive -> %s" % result["root"])
 
