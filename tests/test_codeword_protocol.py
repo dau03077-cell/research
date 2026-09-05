@@ -110,6 +110,9 @@ class TestCodewordProtocol(unittest.TestCase):
         self.assertEqual(result["replay_mode"], "none")
         self.assertEqual(result["active_identity_prefix"], ["id_0", "id_1"])
         self.assertIsNone(result["wm_budget"])
+        self.assertEqual(result["margin_weight"], 0.0)
+        self.assertEqual(result["margin"], 0.0)
+        self.assertFalse(result["margin_enabled"])
         self.assertEqual(result["threshold"]["calibration_source"], "M0_decoy_only")
         self.assertEqual(result["legal_identity_acceptance_rate"], 1.0)
         self.assertEqual(result["complete_prefix_recovery_rate"], 1.0)
@@ -140,6 +143,9 @@ class TestCodewordProtocol(unittest.TestCase):
             "replay_mode": "uniform",
             "active_identity_prefix": ["id_0", "id_1"],
             "wm_budget": 1000,
+            "margin_weight": 0.5,
+            "margin": 1.0,
+            "margin_enabled": True,
         })
         with tempfile.TemporaryDirectory() as temporary:
             output = os.path.join(temporary, "summary.md")
@@ -149,6 +155,9 @@ class TestCodewordProtocol(unittest.TestCase):
             self.assertIn("Current identity: id_1", text)
             self.assertIn("replay_mode: uniform", text)
             self.assertIn("wm_budget: 1000", text)
+            self.assertIn("margin_weight: 0.5", text)
+            self.assertIn("margin: 1.0", text)
+            self.assertIn("margin_enabled: True", text)
             self.assertIn("samples_per_position: 50", text)
             self.assertIn("Clean test accuracy M0: 81.25", text)
             self.assertIn("Final attribution status: `valid_attribution_accepted`", text)

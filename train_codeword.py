@@ -26,11 +26,13 @@ from helpers.codeword_protocol import validate_manifest
 from helpers.codeword_training import (
     assert_training_roots_only,
     infer_samples_per_position,
+    margin_metadata,
     make_fixed_budget_schedule,
     make_uniform_replay_schedule,
     read_codeword_training_contract,
     validate_uniform_schedule_samples,
     validate_stage_lineage,
+    watermark_margin_loss,
 )
 from helpers.loaders import getdataloader
 
@@ -176,8 +178,11 @@ def train_mixed_fixed_budget_epoch_uniform(
     device: str,
     wm_budget: int,
     epoch_seed: int,
+    margin_weight: float = 0.0,
+    margin: float = 0.0,
 ) -> dict:
     """Train one epoch with uniform replay across the complete legal prefix."""
+    margin_config = margin_metadata(margin_weight, margin)
     if wm_budget % N_MIX_STEPS:
         raise ValueError("wm_budget must be divisible by %d" % N_MIX_STEPS)
     schedule, quotas = make_uniform_replay_schedule(
@@ -201,7 +206,7 @@ def train_mixed_fixed_budget_epoch_uniform(
     )
     clean_correct = clean_total = 0
     wm_correct = wm_total = 0
-    clean_loss_total = wm_loss_total = 0.0
+    clean_loss_total = wm_loss_total = wm_margin_loss_total = 0.0
     identity_correct = {identity: 0 for identity in active_identity_prefix}
     identity_total = {identity: 0 for identity in active_identity_prefix}
     identity_position_correct = {
@@ -235,6 +240,12 @@ def train_mixed_fixed_budget_epoch_uniform(
             wm_loss = criterion(wm_logits, wm_targets)
             total_loss = total_loss + wm_loss
             wm_loss_total += wm_loss.item() * wm_targets.size(0)
+            if margin_config["margin_enabled"]:
+                wm_margin_loss = watermark_margin_loss(
+                    wm_logits, wm_targets, margin_config["margin"]
+                )
+                total_loss = total_loss + margin_config["margin_weight"] * wm_margin_loss
+                wm_margin_loss_total += wm_margin_loss.item() * wm_targets.size(0)
             wm_predictions = wm_logits.argmax(dim=1)
             wm_correct += wm_predictions.eq(wm_targets).sum().item()
             wm_total += wm_targets.size(0)
@@ -277,6 +288,8 @@ def train_mixed_fixed_budget_epoch_uniform(
         "clean_loss_mean": clean_loss_total / max(clean_total, 1),
         "wm_loss_total": wm_loss_total,
         "wm_loss_mean": wm_loss_total / max(wm_total, 1),
+        "wm_margin_loss_total": wm_margin_loss_total,
+        "wm_margin_loss_mean": wm_margin_loss_total / max(wm_total, 1),
         "wm_symbol_accuracy": wm_correct / max(wm_total, 1),
         "identity_budget_quotas": quotas["identity_budget_quotas"],
         "identity_sample_counts": identity_total,
@@ -298,6 +311,7 @@ def train_mixed_fixed_budget_epoch_uniform(
         "replay_mode": "uniform",
         "replay_used": True,
         "active_identity_prefix": list(active_identity_prefix),
+        **margin_config,
     }
 
 
@@ -435,6 +449,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--replay-mode", choices=["none", "uniform"], default="none",
         help="watermark replay policy; default none preserves sequential no-replay",
     )
+    parser.add_argument(
+        "--margin-weight", type=float, default=0.0,
+        help="watermark-only output-margin loss weight; 0 disables it",
+    )
+    parser.add_argument(
+        "--margin", type=float, default=0.0,
+        help="required target-vs-nontarget logit margin when margin loss is enabled",
+    )
     parser.add_argument("--stage-epochs", type=int, default=3)
     parser.add_argument("--lr", type=float, default=0.0001)
     parser.add_argument("--batch-size", type=int, default=100)
@@ -458,6 +480,9 @@ def main() -> None:
     args = build_parser().parse_args()
     if args.wm_budget != 1000:
         raise ValueError("codeword v1 fixes the watermark budget at 1000 per epoch")
+    margin_config = margin_metadata(args.margin_weight, args.margin)
+    if margin_config["margin_enabled"] and args.replay_mode != "uniform":
+        raise ValueError("output-margin training requires --replay-mode uniform")
     fix_all_seeds(args.seed)
     roots = assert_training_roots_only(args.train_root, args.query_root, args.decoy_root)
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
@@ -564,6 +589,12 @@ def main() -> None:
         else:
             log.write("training_schedule=mixed_fixed_budget replay_mode=uniform replay_used=true wm_bn_policy=freeze_bn_stats\n")
         log.write("q=10 L=16 wm_budget=1000\n")
+        log.write(
+            "margin_weight=%s margin=%s margin_enabled=%s\n" % (
+                margin_config["margin_weight"], margin_config["margin"],
+                str(margin_config["margin_enabled"]).lower(),
+            )
+        )
         log.write("samples_per_position=%d\n" % samples_per_position)
         log.write("active_identity_prefix=%s\n" % (
             active_identity_prefix if args.replay_mode == "uniform" else [args.identity]
@@ -593,6 +624,8 @@ def main() -> None:
                  for identity in active_identity_prefix}, optimizer,
                 criterion, device, args.wm_budget,
                 args.seed + args.stage * 100000 + epoch,
+                margin_weight=margin_config["margin_weight"],
+                margin=margin_config["margin"],
             )
         else:
             stats = train_mixed_fixed_budget_epoch(
@@ -615,6 +648,7 @@ def main() -> None:
                 active_identity_prefix if args.replay_mode == "uniform" else [args.identity]
             ),
             "wm_budget": args.wm_budget,
+            **margin_config,
         })
         epoch_records.append(stats)
         with open(log_path, "a", encoding="utf-8") as log:
@@ -652,6 +686,7 @@ def main() -> None:
         "identity_budget_quotas": epoch_records[-1]["identity_budget_quotas"],
         "identity_sample_counts": epoch_records[-1]["identity_sample_counts"],
         "replay_used": False,
+        **margin_config,
     }
     if args.replay_mode == "uniform":
         checkpoint.update({
@@ -696,6 +731,7 @@ def main() -> None:
         ),
         "wm_budget": args.wm_budget,
         "replay_used": args.replay_mode == "uniform",
+        **margin_config,
         "identity_budget_quotas_by_epoch": [
             record["identity_budget_quotas"] for record in epoch_records
         ],

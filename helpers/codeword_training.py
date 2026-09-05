@@ -467,6 +467,47 @@ def validate_uniform_schedule_samples(
             )
 
 
+def margin_metadata(margin_weight: float = 0.0, margin: float = 0.0) -> dict[str, Any]:
+    """Normalize reproducible watermark output-margin configuration."""
+    weight = float(margin_weight)
+    required_margin = float(margin)
+    if weight < 0.0:
+        raise ValueError("margin_weight must be non-negative")
+    if required_margin < 0.0:
+        raise ValueError("margin must be non-negative")
+    if weight > 0.0 and required_margin <= 0.0:
+        raise ValueError("margin must be positive when margin_weight is positive")
+    return {
+        "margin_weight": weight,
+        "margin": required_margin,
+        "margin_enabled": bool(weight > 0.0),
+    }
+
+
+def watermark_margin_loss(logits: Any, targets: Any, margin: float):
+    """Penalize watermark outputs below the target-vs-nontarget margin.
+
+    For each sample this is ``max(0, margin - (z_y - max_{c != y} z_c))``.
+    The caller controls its contribution with ``margin_weight``.
+    """
+    required_margin = float(margin)
+    if required_margin < 0.0:
+        raise ValueError("margin must be non-negative")
+    if getattr(logits, "ndim", None) != 2:
+        raise ValueError("logits must have shape [batch, classes]")
+    if getattr(targets, "ndim", None) != 1 or targets.shape[0] != logits.shape[0]:
+        raise ValueError("targets must have shape [batch]")
+    if logits.shape[1] < 2:
+        raise ValueError("margin loss requires at least two classes")
+    if bool(((targets < 0) | (targets >= logits.shape[1])).any().item()):
+        raise ValueError("target index is out of range")
+    target_scores = logits.gather(1, targets.reshape(-1, 1)).squeeze(1)
+    non_target_logits = logits.clone()
+    non_target_logits.scatter_(1, targets.reshape(-1, 1), float("-inf"))
+    highest_non_target = non_target_logits.max(dim=1).values
+    return (required_margin - (target_scores - highest_non_target)).clamp_min(0).mean()
+
+
 def assert_training_roots_only(train_root: str, query_root: str | None, decoy_root: str | None) -> dict[str, str | None]:
     """Reject path aliasing; callers may log query/decoy but must not load them."""
     train = os.path.normcase(os.path.abspath(train_root))

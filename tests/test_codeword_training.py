@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import ast
 import importlib.util
 import inspect
 import json
@@ -38,6 +40,7 @@ assert_training_roots_only = _training.assert_training_roots_only
 make_fixed_budget_schedule = _training.make_fixed_budget_schedule
 make_uniform_replay_schedule = _training.make_uniform_replay_schedule
 infer_samples_per_position = _training.infer_samples_per_position
+margin_metadata = _training.margin_metadata
 read_codeword_training_contract = _training.read_codeword_training_contract
 validate_stage_lineage = _training.validate_stage_lineage
 validate_uniform_schedule_samples = _training.validate_uniform_schedule_samples
@@ -133,6 +136,60 @@ class TestCodewordTrainingContract(unittest.TestCase):
         self.assertEqual(len(schedule), 1000)
         self.assertEqual(stats["identity_budget_quotas"], {"id_0": 1000})
         self.assertEqual(sum(stats["identity_position_quotas"]["id_0"]), 1000)
+
+    def test_uniform_margin_configuration_preserves_budget_and_stage_prefixes(self):
+        configuration = margin_metadata(margin_weight=0.5, margin=1.0)
+        self.assertTrue(configuration["margin_enabled"])
+        positions = {
+            "id_%d" % identity: [
+                list(range(identity * 3200 + position * 200,
+                           identity * 3200 + (position + 1) * 200))
+                for position in range(L)
+            ] for identity in range(3)
+        }
+        for prefix in (["id_0"], ["id_0", "id_1"], ["id_0", "id_1", "id_2"]):
+            schedule, stats = make_uniform_replay_schedule(
+                positions, prefix, wm_budget=1000, epoch_seed=314159
+            )
+            self.assertEqual(len(schedule), 1000)
+            self.assertEqual(sum(stats["identity_budget_quotas"].values()), 1000)
+            self.assertEqual({item[0] for item in schedule}, set(prefix))
+
+    def test_margin_metadata_defaults_to_disabled_and_is_serializable(self):
+        self.assertEqual(margin_metadata(), {
+            "margin_weight": 0.0,
+            "margin": 0.0,
+            "margin_enabled": False,
+        })
+        configured = margin_metadata(0.25, 1.5)
+        self.assertEqual(configured["margin_weight"], 0.25)
+        self.assertEqual(configured["margin"], 1.5)
+        self.assertTrue(configured["margin_enabled"])
+        self.assertEqual(set(configured), {
+            "margin_weight", "margin", "margin_enabled",
+        })
+        with self.assertRaisesRegex(ValueError, "margin_weight"):
+            margin_metadata(-0.1, 1.0)
+        with self.assertRaisesRegex(ValueError, "positive"):
+            margin_metadata(0.1, 0.0)
+
+    def test_parser_defaults_disable_output_margin_without_runtime_dependencies(self):
+        source = Path(_ROOT, "train_codeword.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        parser_function = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "build_parser"
+        )
+        namespace = {"argparse": argparse}
+        exec(
+            compile(ast.Module(body=[parser_function], type_ignores=[]),
+                    "train_codeword.py", "exec"),
+            namespace,
+        )
+        parsed = namespace["build_parser"]().parse_args([])
+        self.assertEqual(parsed.replay_mode, "none")
+        self.assertEqual(parsed.margin_weight, 0.0)
+        self.assertEqual(parsed.margin, 0.0)
 
     def test_uniform_stage_one_200_sample_contract_preserves_positions_and_labels(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -511,6 +568,21 @@ class TestCodewordTrainingTorchContracts(unittest.TestCase):
         parsed = build_parser().parse_args([])
         self.assertEqual(parsed.replay_mode, "none")
         self.assertEqual(parsed.wm_budget, 1000)
+        self.assertEqual(parsed.margin_weight, 0.0)
+        self.assertEqual(parsed.margin, 0.0)
+
+    def test_watermark_margin_loss_raises_target_logit_and_suppresses_non_target_logit(self):
+        from helpers.codeword_training import watermark_margin_loss
+
+        logits = torch.tensor([[3.0, 1.0, 0.0], [1.0, 4.0, 3.0]], requires_grad=True)
+        targets = torch.tensor([0, 1])
+        loss = watermark_margin_loss(logits, targets, margin=3.0)
+        self.assertAlmostEqual(loss.item(), 1.5)
+        loss.backward()
+        self.assertLess(logits.grad[0, 0].item(), 0.0)
+        self.assertGreater(logits.grad[0, 1].item(), 0.0)
+        self.assertLess(logits.grad[1, 1].item(), 0.0)
+        self.assertGreater(logits.grad[1, 2].item(), 0.0)
 
     def test_train_parser_exposes_lineage_only_preflight(self):
         from train_codeword import build_parser

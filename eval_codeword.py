@@ -361,6 +361,9 @@ def evaluate_codeword_observations(
         "replay_mode": "none",
         "active_identity_prefix": [entry["identity"] for entry in active],
         "wm_budget": None,
+        "margin_weight": 0.0,
+        "margin": 0.0,
+        "margin_enabled": False,
         "current_identity": next(
             (entry["identity"] for entry in legal
              if int(entry["stage"]) == int(stage)),
@@ -429,6 +432,9 @@ def write_codeword_artifact(
         "- replay_mode: %s" % result.get("replay_mode", "none"),
         "- active_identity_prefix: %s" % result.get("active_identity_prefix"),
         "- wm_budget: %s" % result.get("wm_budget"),
+        "- margin_weight: %s" % result.get("margin_weight", 0.0),
+        "- margin: %s" % result.get("margin", 0.0),
+        "- margin_enabled: %s" % result.get("margin_enabled", False),
         "- samples_per_position: %s" % samples_per_position,
         "- epoch: %s" % (epoch if epoch is not None else "unknown"),
         "- seed: %s" % (seed if seed is not None else "unknown"),
@@ -641,6 +647,11 @@ def main() -> None:
     result["wm_budget"] = mt_metadata.get(
         "wm_budget", mt_metadata.get("wm_budget_per_epoch")
     )
+    result["margin_weight"] = float(mt_metadata.get("margin_weight", 0.0))
+    result["margin"] = float(mt_metadata.get("margin", 0.0))
+    result["margin_enabled"] = bool(mt_metadata.get(
+        "margin_enabled", result["margin_weight"] > 0.0
+    ))
     os.makedirs(args.out_dir, exist_ok=True)
     output = Path(args.out_dir) / ("%s.json" % args.runname)
     output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
