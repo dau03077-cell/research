@@ -29,6 +29,7 @@ from helpers.codeword_training import (
     make_fixed_budget_schedule,
     make_uniform_replay_schedule,
     read_codeword_training_contract,
+    validate_uniform_schedule_samples,
     validate_stage_lineage,
 )
 from helpers.loaders import getdataloader
@@ -169,6 +170,7 @@ def train_mixed_fixed_budget_epoch_uniform(
     wm_samples_by_identity: dict[str, list[tuple[torch.Tensor, torch.Tensor, int, str]]],
     position_indices_by_identity: dict[str, list[list[int]]],
     active_identity_prefix: list[str],
+    codeword_by_identity: dict[str, list[int]],
     optimizer,
     criterion,
     device: str,
@@ -181,6 +183,9 @@ def train_mixed_fixed_budget_epoch_uniform(
     schedule, quotas = make_uniform_replay_schedule(
         position_indices_by_identity, active_identity_prefix,
         wm_budget, epoch_seed,
+    )
+    validate_uniform_schedule_samples(
+        schedule, wm_samples_by_identity, codeword_by_identity,
     )
     mixed_positions = _mixed_step_positions(len(clean_loader))
     wm_per_step = wm_budget // N_MIX_STEPS
@@ -583,7 +588,9 @@ def main() -> None:
         if args.replay_mode == "uniform":
             stats = train_mixed_fixed_budget_epoch_uniform(
                 model, train_loader, wm_samples_by_identity,
-                position_indices_by_identity, active_identity_prefix, optimizer,
+                position_indices_by_identity, active_identity_prefix,
+                {identity: contracts_by_identity[identity]["codeword"]
+                 for identity in active_identity_prefix}, optimizer,
                 criterion, device, args.wm_budget,
                 args.seed + args.stage * 100000 + epoch,
             )

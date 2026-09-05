@@ -365,6 +365,7 @@ def make_uniform_replay_schedule(
             for position in range(len(positions))
         ]
         identity_position_quotas[identity] = position_quotas
+        per_position_schedule: dict[int, list[tuple[str, int, int]]] = {}
         identity_schedule: list[tuple[str, int, int]] = []
         for position, position_quota in enumerate(position_quotas):
             # Local deterministic permutation; each epoch samples without
@@ -379,8 +380,29 @@ def make_uniform_replay_schedule(
             rng.shuffle(candidates)
             selected = [candidates[index % len(candidates)]
                         for index in range(position_quota)]
-            identity_schedule.extend(
+            per_position_schedule[position] = [
                 (identity, sample_index, position) for sample_index in selected
+            ]
+
+        # Keep position order interleaved within each identity.  A contiguous
+        # position block changes the stage-1 training distribution and can make
+        # a single identity behave differently from the no-replay schedule.
+        position_cursors = [0] * len(positions)
+        while len(identity_schedule) < identity_quotas[identity]:
+            progressed = False
+            for position in range(len(positions)):
+                cursor = position_cursors[position]
+                values = per_position_schedule[position]
+                if cursor >= len(values):
+                    continue
+                identity_schedule.append(values[cursor])
+                position_cursors[position] = cursor + 1
+                progressed = True
+            if not progressed:
+                break
+        if len(identity_schedule) != identity_quotas[identity]:
+            raise AssertionError(
+                "uniform identity schedule did not meet its quota for %s" % identity
             )
         per_identity_schedule[identity] = identity_schedule
 
@@ -406,6 +428,43 @@ def make_uniform_replay_schedule(
         "identity_budget_quotas": identity_quotas,
         "identity_position_quotas": identity_position_quotas,
     }
+
+
+def validate_uniform_schedule_samples(
+    schedule: list[tuple[str, int, int]],
+    samples_by_identity: Mapping[str, list[tuple[Any, Any, int, str]]],
+    codeword_by_identity: Mapping[str, list[int]],
+) -> None:
+    """Verify schedule references against preloaded loader samples.
+
+    The schedule stores a global sample index for each identity.  This guard
+    makes the index/position/label contract explicit before any optimizer
+    update can occur.
+    """
+    for item_index, (identity, sample_index, position) in enumerate(schedule):
+        if identity not in samples_by_identity:
+            raise ValueError("uniform schedule references unknown identity %s" % identity)
+        if identity not in codeword_by_identity:
+            raise ValueError("uniform schedule is missing codeword for %s" % identity)
+        samples = samples_by_identity[identity]
+        if not 0 <= int(sample_index) < len(samples):
+            raise ValueError("uniform schedule sample index is out of range at %d" % item_index)
+        if not 0 <= int(position) < L:
+            raise ValueError("uniform schedule position is out of range at %d" % item_index)
+        sample = samples[int(sample_index)]
+        if int(sample[2]) != int(position):
+            raise ValueError(
+                "uniform schedule position mismatch at %d: sample=%d schedule=%d"
+                % (item_index, int(sample[2]), int(position))
+            )
+        if len(sample) >= 4 and str(sample[3]) != str(identity):
+            raise ValueError("uniform schedule identity mismatch at %d" % item_index)
+        expected_label = int(codeword_by_identity[identity][int(position)])
+        if int(sample[1]) != expected_label:
+            raise ValueError(
+                "uniform schedule label mismatch at %d: sample=%d expected=%d"
+                % (item_index, int(sample[1]), expected_label)
+            )
 
 
 def assert_training_roots_only(train_root: str, query_root: str | None, decoy_root: str | None) -> dict[str, str | None]:

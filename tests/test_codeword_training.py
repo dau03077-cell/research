@@ -40,6 +40,7 @@ make_uniform_replay_schedule = _training.make_uniform_replay_schedule
 infer_samples_per_position = _training.infer_samples_per_position
 read_codeword_training_contract = _training.read_codeword_training_contract
 validate_stage_lineage = _training.validate_stage_lineage
+validate_uniform_schedule_samples = _training.validate_uniform_schedule_samples
 validate_stage_lineage = _training.validate_stage_lineage
 
 
@@ -132,6 +133,63 @@ class TestCodewordTrainingContract(unittest.TestCase):
         self.assertEqual(len(schedule), 1000)
         self.assertEqual(stats["identity_budget_quotas"], {"id_0": 1000})
         self.assertEqual(sum(stats["identity_position_quotas"]["id_0"]), 1000)
+
+    def test_uniform_stage_one_200_sample_contract_preserves_positions_and_labels(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest, root = self._write_k1_train_tree(temporary, samples_per_position=200)
+            contract = read_codeword_training_contract(
+                str(root / "codeword_manifest.json"), str(root),
+                identity="id_0", samples_per_position=200,
+            )
+            positions = {"id_0": contract["position_indices"]}
+            schedule, stats = make_uniform_replay_schedule(
+                positions, ["id_0"], wm_budget=1000, epoch_seed=314159,
+            )
+            self.assertEqual(len(schedule), 1000)
+            self.assertEqual(stats["identity_budget_quotas"], {"id_0": 1000})
+            position_counts = [
+                sum(item[2] == position for item in schedule)
+                for position in range(L)
+            ]
+            self.assertLessEqual(max(position_counts) - min(position_counts), 1)
+            self.assertEqual(
+                position_counts, stats["identity_position_quotas"]["id_0"]
+            )
+            self.assertTrue(all(item[0] == "id_0" for item in schedule))
+            self.assertEqual(
+                {item[2] for item in schedule[:L]}, set(range(L))
+            )
+            self.assertTrue(all(
+                item[2] == item[1] // 200 for item in schedule
+            ))
+
+            samples = [
+                (None, contract["labels"][index], index // 200, "id_0")
+                for index in range(len(contract["labels"]))
+            ]
+            validate_uniform_schedule_samples(
+                schedule, {"id_0": samples}, {"id_0": contract["codeword"]}
+            )
+            self.assertTrue(all(
+                str(root / "query") not in path and str(root / "decoy") not in path
+                for path in contract["ordered_paths"]
+            ))
+
+    def test_uniform_schedule_rejects_position_or_label_loader_mismatch(self):
+        positions = {"id_0": [list(range(position, position + 1)) for position in range(L)]}
+        schedule, _ = make_uniform_replay_schedule(positions, ["id_0"], 16, 0)
+        samples = [
+            (None, 0, index, "id_0") for index in range(L)
+        ]
+        with self.assertRaisesRegex(ValueError, "label mismatch"):
+            validate_uniform_schedule_samples(
+                schedule, {"id_0": samples}, {"id_0": [1] * L}
+            )
+        samples[0] = (None, 1, 1, "id_0")
+        with self.assertRaisesRegex(ValueError, "position mismatch"):
+            validate_uniform_schedule_samples(
+                schedule, {"id_0": samples}, {"id_0": [0] * L}
+            )
 
     def test_uniform_replay_schedule_only_consumes_active_train_identities(self):
         positions = {
