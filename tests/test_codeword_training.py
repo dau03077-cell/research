@@ -103,6 +103,10 @@ class TestCodewordTrainingContract(unittest.TestCase):
             for identity, position_quotas in stats["identity_position_quotas"].items():
                 self.assertEqual(sum(position_quotas), stats["identity_budget_quotas"][identity])
                 self.assertLessEqual(max(position_quotas) - min(position_quotas), 1)
+                self.assertEqual(
+                    sum(item[0] == identity for item in schedule),
+                    stats["identity_budget_quotas"][identity],
+                )
             schedules.append(stats["identity_budget_quotas"])
         self.assertEqual(
             [max(quotas, key=quotas.get) for quotas in schedules],
@@ -114,6 +118,10 @@ class TestCodewordTrainingContract(unittest.TestCase):
             )
             self.assertEqual(len(schedule), 1000)
             self.assertEqual(sum(stats["identity_budget_quotas"].values()), 1000)
+            for start in range(0, 1000, 100):
+                batch = schedule[start:start + 100]
+                counts = [sum(item[0] == identity for item in batch) for identity in prefix]
+                self.assertLessEqual(max(counts) - min(counts), 1)
 
     def test_uniform_replay_supports_single_identity_and_50_position_contract(self):
         positions = {"id_0": [list(range(position * 50, position * 50 + 50))
@@ -231,13 +239,57 @@ class TestCodewordTrainingContract(unittest.TestCase):
             manifest_sha256="manifest-sha256",
         )
         self.assertEqual(accepted["previous_entry"]["identity"], "id_0")
-
         metadata["commitment"] = "wrong"
         with self.assertRaises(ValueError):
             validate_stage_lineage(
                 manifest, "id_1", 2, "m1-sha256", metadata,
                 manifest_sha256="manifest-sha256",
             )
+
+    def test_uniform_active_identity_prefix_is_exact_for_stages_one_two_three(self):
+        manifest = build_manifest(3, 0, "m0-sha256", min_distance=0, seed=4)
+        legal = sorted(
+            (entry for entry in manifest["entries"] if entry["kind"] == "legal"),
+            key=lambda entry: entry["stage"],
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest_path = Path(temporary) / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            for stage, entry in enumerate(legal, start=1):
+                metadata = None
+                base_hash = "m0-sha256"
+                if stage > 1:
+                    predecessor = legal[stage - 2]
+                    metadata = {
+                        "run_type": "black_box_codeword",
+                        "stage": stage - 1,
+                        "identity": predecessor["identity"],
+                        "codeword": predecessor["codeword"],
+                        "commitment": predecessor["commitment"],
+                        "parent_hash": predecessor["parent_hash"],
+                        "manifest": str(manifest_path),
+                        "manifest_sha256": "manifest-sha256",
+                        "replay_mode": "uniform",
+                        "replay_used": True,
+                        "active_identity_prefix": [
+                            item["identity"] for item in legal[:stage - 1]
+                        ],
+                        "wm_budget": 1000,
+                    }
+                    base_hash = "stage-%d-sha256" % (stage - 1)
+                validate_stage_lineage(
+                    manifest,
+                    entry["identity"],
+                    stage,
+                    base_hash,
+                    metadata,
+                    manifest_path=str(manifest_path),
+                    manifest_sha256="manifest-sha256",
+                    replay_mode="uniform",
+                    active_identity_prefix=[
+                        item["identity"] for item in legal[:stage]
+                    ],
+                )
 
     def test_uniform_stage_two_rejects_no_replay_or_missing_replay_predecessor(self):
         manifest = build_manifest(2, 0, "m0-sha256", min_distance=0, seed=4)
@@ -300,6 +352,32 @@ class TestCodewordTrainingContract(unittest.TestCase):
                 manifest_sha256="manifest-sha256",
             )
 
+    def test_parent_manifest_path_is_checked_even_when_manifest_sha_is_present(self):
+        manifest = build_manifest(2, 0, "m0-sha256", min_distance=0, seed=5)
+        parent = next(
+            entry for entry in manifest["entries"]
+            if entry["kind"] == "legal" and entry["stage"] == 1
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest_path = Path(temporary) / "manifest.json"
+            other_path = Path(temporary) / "other.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            metadata = {
+                "run_type": "black_box_codeword",
+                "stage": 1,
+                "identity": "id_0",
+                "codeword": list(parent["codeword"]),
+                "commitment": parent["commitment"],
+                "parent_hash": parent["parent_hash"],
+                "manifest": str(other_path),
+                "manifest_sha256": "manifest-sha256",
+            }
+            with self.assertRaisesRegex(ValueError, "manifest path"):
+                validate_stage_lineage(
+                    manifest, "id_1", 2, "m1-sha256", metadata,
+                    manifest_path=str(manifest_path),
+                    manifest_sha256="manifest-sha256",
+                )
     def test_legacy_parent_without_manifest_hash_requires_matching_absolute_path(self):
         manifest = build_manifest(2, 0, "m0-sha256", min_distance=0, seed=5)
         parent = next(
@@ -369,6 +447,13 @@ except ImportError:  # pragma: no cover - environment dependent
 
 @unittest.skipUnless(HAS_TORCH, "torch not available")
 class TestCodewordTrainingTorchContracts(unittest.TestCase):
+    def test_train_parser_defaults_to_no_replay(self):
+        from train_codeword import build_parser
+
+        parsed = build_parser().parse_args([])
+        self.assertEqual(parsed.replay_mode, "none")
+        self.assertEqual(parsed.wm_budget, 1000)
+
     def test_train_parser_exposes_lineage_only_preflight(self):
         from train_codeword import build_parser
 

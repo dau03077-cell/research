@@ -107,6 +107,9 @@ class TestCodewordProtocol(unittest.TestCase):
             self.manifest, legal_observed, decoy_observed, decoy_observed,
             stage=2, max_fpr=0.05, observed_order=["id_0", "id_1"],
         )
+        self.assertEqual(result["replay_mode"], "none")
+        self.assertEqual(result["active_identity_prefix"], ["id_0", "id_1"])
+        self.assertIsNone(result["wm_budget"])
         self.assertEqual(result["threshold"]["calibration_source"], "M0_decoy_only")
         self.assertEqual(result["legal_identity_acceptance_rate"], 1.0)
         self.assertEqual(result["complete_prefix_recovery_rate"], 1.0)

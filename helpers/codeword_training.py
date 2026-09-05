@@ -252,6 +252,10 @@ def validate_stage_lineage(
         recorded_prefix = metadata.get("active_identity_prefix")
         if list(recorded_prefix or []) != expected_prefix:
             raise ValueError("parent checkpoint active identity prefix does not match predecessor")
+
+        recorded_budget = metadata.get("wm_budget", metadata.get("wm_budget_per_epoch"))
+        if recorded_budget is not None and int(recorded_budget) != 1000:
+            raise ValueError("uniform replay predecessor wm_budget must be 1000")
     if active_identity_prefix is not None:
         expected_current_prefix = [
             item["identity"] for item in legal
@@ -264,15 +268,15 @@ def validate_stage_lineage(
     if recorded_manifest_sha256 is not None:
         if manifest_sha256 is None or str(recorded_manifest_sha256) != str(manifest_sha256):
             raise ValueError("parent checkpoint manifest SHA-256 does not match requested manifest")
-    else:
-        # Older stage-1 checkpoints predate manifest_sha256.  They are
-        # accepted only when their recorded absolute manifest path is the
-        # exact path supplied for this run.
-        if manifest_path is None:
-            raise ValueError("legacy parent checkpoint requires manifest path compatibility check")
+    if manifest_path is not None:
         recorded_manifest = metadata.get("manifest")
         if recorded_manifest is None or Path(recorded_manifest).resolve() != Path(manifest_path).resolve():
             raise ValueError("parent checkpoint manifest path does not match requested manifest")
+    elif recorded_manifest_sha256 is None:
+        # Older stage-1 checkpoints predate manifest_sha256.  They are
+        # accepted only when their recorded absolute manifest path is the
+        # exact path supplied for this run.
+        raise ValueError("legacy parent checkpoint requires manifest path compatibility check")
 
     return {
         "entry": entry,
@@ -348,7 +352,7 @@ def make_uniform_replay_schedule(
         identity: base + (1 if (index - int(epoch_seed)) % identity_count < remainder else 0)
         for index, identity in enumerate(active)
     }
-    schedule: list[tuple[str, int, int]] = []
+    per_identity_schedule: dict[str, list[tuple[str, int, int]]] = {}
     identity_position_quotas: dict[str, list[int]] = {}
     for identity_index, identity in enumerate(active):
         positions = position_indices_by_identity[identity]
@@ -361,6 +365,7 @@ def make_uniform_replay_schedule(
             for position in range(len(positions))
         ]
         identity_position_quotas[identity] = position_quotas
+        identity_schedule: list[tuple[str, int, int]] = []
         for position, position_quota in enumerate(position_quotas):
             # Local deterministic permutation; each epoch samples without
             # replacement whenever the bucket is large enough.  For the
@@ -374,7 +379,27 @@ def make_uniform_replay_schedule(
             rng.shuffle(candidates)
             selected = [candidates[index % len(candidates)]
                         for index in range(position_quota)]
-            schedule.extend((identity, sample_index, position) for sample_index in selected)
+            identity_schedule.extend(
+                (identity, sample_index, position) for sample_index in selected
+            )
+        per_identity_schedule[identity] = identity_schedule
+
+    # Interleave identities so every mixed watermark step receives the same
+    # replay policy instead of training one identity in a contiguous block.
+    schedule: list[tuple[str, int, int]] = []
+    cursors = {identity: 0 for identity in active}
+    while len(schedule) < int(wm_budget):
+        progressed = False
+        for identity in active:
+            cursor = cursors[identity]
+            values = per_identity_schedule[identity]
+            if cursor >= len(values):
+                continue
+            schedule.append(values[cursor])
+            cursors[identity] = cursor + 1
+            progressed = True
+        if not progressed:
+            break
     if len(schedule) != int(wm_budget):
         raise AssertionError("uniform replay schedule did not meet requested budget")
     return schedule, {

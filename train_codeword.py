@@ -1,4 +1,4 @@
-"""No-replay trainer for the black-box cumulative codeword protocol.
+"""Codeword trainer for the black-box cumulative codeword protocol.
 
 This entry point neither imports nor modifies the legacy lineage training
 path.  It uses only ``train_root`` for optimizer updates; query and decoy
@@ -555,13 +555,14 @@ def main() -> None:
     with open(log_path, "w", encoding="utf-8") as log:
         log.write("run_type=black_box_codeword_training\n")
         if args.replay_mode == "none":
-            log.write("training_schedule=mixed_fixed_budget replay_used=false wm_bn_policy=freeze_bn_stats\n")
+            log.write("training_schedule=mixed_fixed_budget replay_mode=none replay_used=false wm_bn_policy=freeze_bn_stats\n")
         else:
             log.write("training_schedule=mixed_fixed_budget replay_mode=uniform replay_used=true wm_bn_policy=freeze_bn_stats\n")
         log.write("q=10 L=16 wm_budget=1000\n")
         log.write("samples_per_position=%d\n" % samples_per_position)
-        if args.replay_mode == "uniform":
-            log.write("active_identity_prefix=%s\n" % active_identity_prefix)
+        log.write("active_identity_prefix=%s\n" % (
+            active_identity_prefix if args.replay_mode == "uniform" else [args.identity]
+        ))
         log.write("train_root=%s\nquery_root=NOT_LOADED:%s\ndecoy_root=NOT_LOADED:%s\n" % (
             roots["train_root"], roots["query_root"], roots["decoy_root"]
         ))
@@ -591,7 +592,23 @@ def main() -> None:
                 model, train_loader, wm_samples, contract["position_indices"], optimizer,
                 criterion, device, args.wm_budget, args.seed + epoch,
             )
-        stats.update({"epoch": epoch, "actual_lr": actual_lr})
+        if args.replay_mode == "none":
+            stats.update({
+                "identity_budget_quotas": {args.identity: sum(stats["position_budget_quotas"])},
+                "identity_sample_counts": {args.identity: stats["n_wm_samples"]},
+                "identity_position_quotas": {args.identity: stats["position_budget_quotas"]},
+                "identity_position_sample_counts": {args.identity: stats["position_sample_counts"]},
+            })
+        stats.update({
+            "epoch": epoch,
+            "actual_lr": actual_lr,
+            "replay_mode": args.replay_mode,
+            "replay_used": args.replay_mode == "uniform",
+            "active_identity_prefix": list(
+                active_identity_prefix if args.replay_mode == "uniform" else [args.identity]
+            ),
+            "wm_budget": args.wm_budget,
+        })
         epoch_records.append(stats)
         with open(log_path, "a", encoding="utf-8") as log:
             log.write(json.dumps(stats, sort_keys=True) + "\n")
@@ -620,15 +637,19 @@ def main() -> None:
         "manifest": os.path.abspath(args.manifest),
         "query_root_loaded_for_training": False,
         "decoy_root_loaded_for_training": False,
+        "replay_mode": args.replay_mode,
+        "active_identity_prefix": list(
+            active_identity_prefix if args.replay_mode == "uniform" else [args.identity]
+        ),
+        "wm_budget": args.wm_budget,
+        "identity_budget_quotas": epoch_records[-1]["identity_budget_quotas"],
+        "identity_sample_counts": epoch_records[-1]["identity_sample_counts"],
         "replay_used": False,
     }
     if args.replay_mode == "uniform":
         checkpoint.update({
             "method": "codeword_uniform_replay",
-            "replay_mode": "uniform",
             "replay_used": True,
-            "active_identity_prefix": list(active_identity_prefix),
-            "wm_budget": args.wm_budget,
             "identity_budget_quotas": epoch_records[-1]["identity_budget_quotas"],
             "identity_sample_counts": epoch_records[-1]["identity_sample_counts"],
             "identity_position_quotas": epoch_records[-1]["identity_position_quotas"],
@@ -662,22 +683,23 @@ def main() -> None:
         "samples_per_position": samples_per_position,
         "query_root_loaded_for_training": False,
         "decoy_root_loaded_for_training": False,
-        "replay_used": False,
+        "replay_mode": args.replay_mode,
+        "active_identity_prefix": list(
+            active_identity_prefix if args.replay_mode == "uniform" else [args.identity]
+        ),
+        "wm_budget": args.wm_budget,
+        "replay_used": args.replay_mode == "uniform",
+        "identity_budget_quotas_by_epoch": [
+            record["identity_budget_quotas"] for record in epoch_records
+        ],
+        "identity_sample_counts_by_epoch": [
+            record["identity_sample_counts"] for record in epoch_records
+        ],
         "epoch_records": epoch_records,
     }
     if args.replay_mode == "uniform":
         ledger.update({
             "method": "codeword_uniform_replay",
-            "replay_mode": "uniform",
-            "replay_used": True,
-            "active_identity_prefix": list(active_identity_prefix),
-            "wm_budget": args.wm_budget,
-            "identity_budget_quotas_by_epoch": [
-                record["identity_budget_quotas"] for record in epoch_records
-            ],
-            "identity_sample_counts_by_epoch": [
-                record["identity_sample_counts"] for record in epoch_records
-            ],
             "identity_position_quotas_by_epoch": [
                 record["identity_position_quotas"] for record in epoch_records
             ],

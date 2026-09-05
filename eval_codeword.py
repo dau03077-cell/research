@@ -358,6 +358,9 @@ def evaluate_codeword_observations(
         "length": int(manifest["length"]),
         "num_stages": int(manifest["num_stages"]),
         "stage": int(stage),
+        "replay_mode": "none",
+        "active_identity_prefix": [entry["identity"] for entry in active],
+        "wm_budget": None,
         "current_identity": next(
             (entry["identity"] for entry in legal
              if int(entry["stage"]) == int(stage)),
