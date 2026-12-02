@@ -1,0 +1,34 @@
+Source-only allowlist; excludes run_controlled.py, FedIPR code, datasets, images, checkpoints and historical results.
+LICENSE  |  license
+check_uniform_margin_run.py  |  post-run actual-budget/loss/provenance checks
+codeword_decision.py  |  runtime dependency
+docs/CODEWORD_EVALUATION_V2.md  |  updated user-confirmed historical lineage provenance
+docs/UNIFORM_MARGIN_K3_STAGE1_E3.md  |  upload/dependency/preflight/run instructions and claim limits
+eval_codeword.py  |  unified evaluator and per-image predictions including M0 decoys
+helpers/ImageFolderCustomClass.py  |  runtime dependency
+helpers/__init__.py  |  runtime dependency
+helpers/codeword_loader.py  |  runtime dependency
+helpers/codeword_protocol.py  |  runtime dependency
+helpers/codeword_run_audit.py  |  runtime dependency
+helpers/codeword_training.py  |  runtime dependency
+helpers/consts.py  |  runtime dependency
+helpers/loaders.py  |  runtime dependency
+helpers/utils.py  |  runtime dependency
+models/__init__.py  |  runtime dependency
+models/resnet.py  |  runtime dependency
+preflight_uniform_margin.py  |  read-only WatermarkNN project-resource audit; no training
+reevaluate_codeword_json.py  |  unified decision regression dependency; no historical outputs included
+requirements-uniform-margin.txt  |  all external runtime dependency requirements
+run_autodl_uniform_margin.sh  |  complete real-path AutoDL commands; preflight is default
+tests/__init__.py  |  regression tests
+tests/test_codeword_decision.py  |  regression tests
+tests/test_codeword_protocol.py  |  regression tests
+tests/test_codeword_training.py  |  regression tests
+tests/test_uniform_margin_delivery.py  |  regression tests
+train_codeword.py  |  existing uniform + margin trainer; strict output/provenance/finite-loss patches
+trainer_multi.py  |  runtime dependency
+verify_uniform_lineage.py  |  read-only historical lineage tool; regression dependency
+TEST_RESULTS.txt  |  actual isolated-package test output and limitations
+FILE_LIST.txt  |  this list
+SOURCE_BUNDLE.json  |  version/base commit and SHA256 hashes
+SHA256SUMS  |  checksums of all other bundled files

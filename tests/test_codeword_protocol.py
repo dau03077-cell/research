@@ -116,8 +116,9 @@ class TestCodewordProtocol(unittest.TestCase):
         self.assertEqual(result["threshold"]["calibration_source"], "M0_decoy_only")
         self.assertEqual(result["legal_identity_acceptance_rate"], 1.0)
         self.assertEqual(result["complete_prefix_recovery_rate"], 1.0)
-        self.assertEqual(result["latest_authorized_holder_identification_rate"], 1.0)
-        self.assertEqual(result["final_attribution_status"], "valid_attribution_accepted")
+        self.assertIsNone(result["latest_authorized_holder_identification_rate"])
+        self.assertEqual(result["latest_registered_identity_prefix_recovery_rate"], 1.0)
+        self.assertEqual(result["final_attribution_status"], "registered_prefix_recovered_crypto_unverified")
         self.assertEqual(result["chain_status"], "accepted")
         self.assertEqual(result["decoy_fpr"], 0.0)
         self.assertEqual(result["decoy_valid_attribution_rate"], 0.0)
@@ -160,9 +161,10 @@ class TestCodewordProtocol(unittest.TestCase):
             self.assertIn("margin_enabled: True", text)
             self.assertIn("samples_per_position: 50", text)
             self.assertIn("Clean test accuracy M0: 81.25", text)
-            self.assertIn("Final attribution status: `valid_attribution_accepted`", text)
+            self.assertIn("Final attribution status: `registered_prefix_recovered_crypto_unverified`", text)
             self.assertIn("distance-based FPR", text)
-            self.assertIn("Decoy valid attribution rate: 0.0", text)
+            self.assertIn("Decoy single-identity false acceptance rate: 0.0", text)
+            self.assertIn("Cryptographic binding: unverified", text)
             self.assertIn("不能将 distance-based FPR 解释为最终误归因率", text)
 
     def test_k1_exact_recovery_has_explicit_final_attribution_status(self):
@@ -178,7 +180,7 @@ class TestCodewordProtocol(unittest.TestCase):
             manifest, candidate, decoy, decoy, stage=1,
             observed_order=[legal[0]["identity"]],
         )
-        self.assertEqual(result["final_attribution_status"], "valid_attribution_accepted")
+        self.assertEqual(result["final_attribution_status"], "registered_prefix_recovered_crypto_unverified")
         self.assertEqual(result["chain_status"], "accepted")
         self.assertIsNotNone(result["chain_status"])
         self.assertTrue(result["candidate_results"][0]["valid_attribution"])

@@ -1,0 +1,6 @@
+# Use the existing compatible AutoDL CUDA torch/torchvision pair when available.
+# Resolved exact versions are recorded in environment.txt and preflight.json.
+torch>=2.0,<3
+torchvision>=0.15,<1
+numpy>=1.24,<3
+Pillow>=9,<13

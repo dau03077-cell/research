@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -471,6 +472,8 @@ def margin_metadata(margin_weight: float = 0.0, margin: float = 0.0) -> dict[str
     """Normalize reproducible watermark output-margin configuration."""
     weight = float(margin_weight)
     required_margin = float(margin)
+    if not math.isfinite(weight) or not math.isfinite(required_margin):
+        raise ValueError("margin_weight and margin must be finite")
     if weight < 0.0:
         raise ValueError("margin_weight must be non-negative")
     if required_margin < 0.0:

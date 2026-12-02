@@ -35,6 +35,9 @@ from helpers.codeword_training import (
     watermark_margin_loss,
 )
 from helpers.loaders import getdataloader
+from helpers.codeword_run_audit import (
+    source_record, reserve_new_directories, require_finite_losses,
+)
 
 
 N_MIX_STEPS = 10
@@ -257,6 +260,8 @@ def train_mixed_fixed_budget_epoch_uniform(
                 identity_position_total[identity][position] += 1
                 identity_position_correct[identity][position] += int(prediction == int(target))
             wm_step += 1
+        if not bool(torch.isfinite(total_loss).item()):
+            raise FloatingPointError("non-finite uniform loss before optimizer update")
         total_loss.backward()
         optimizer.step()
         if (clean_index + 1) % 10 == 0 or clean_index + 1 == total_clean_batches:
@@ -282,6 +287,7 @@ def train_mixed_fixed_budget_epoch_uniform(
     )
     return {
         "n_clean_batches": len(clean_loader),
+        "n_clean_samples": clean_total,
         "n_wm_samples": wm_total,
         "wm_budget": wm_budget,
         "clean_train_accuracy": clean_correct / max(clean_total, 1),
@@ -469,6 +475,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runname", default="codeword_stage_v1")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--require-new-output-dirs", action="store_true",
+                        help="refuse even empty existing save/log/results directories")
     parser.add_argument(
         "--verify-lineage-only", action="store_true",
         help="validate the stage/identity/parent-checkpoint chain without training",
@@ -478,6 +486,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
+    if args.stage_epochs <= 0:
+        raise ValueError("--stage-epochs must be positive")
     if args.wm_budget != 1000:
         raise ValueError("codeword v1 fixes the watermark budget at 1000 per epoch")
     margin_config = margin_metadata(args.margin_weight, args.margin)
@@ -543,8 +553,12 @@ def main() -> None:
         active_identity_prefix=(active_identity_prefix
                                 if args.replay_mode == "uniform" else None),
     )
-    for directory in (args.save_dir, args.log_dir, args.results_dir):
-        os.makedirs(directory, exist_ok=True)
+    provenance = source_record()
+    if args.require_new_output_dirs:
+        reserve_new_directories((args.save_dir, args.log_dir, args.results_dir))
+    else:
+        for directory in (args.save_dir, args.log_dir, args.results_dir):
+            os.makedirs(directory, exist_ok=True)
     checkpoint_path = os.path.join(args.save_dir, "M_%d_%s.t7" % (args.stage, args.runname))
     log_path = os.path.join(args.log_dir, "log_%s.txt" % args.runname)
     ledger_path = os.path.join(args.results_dir, "ledger_%s.jsonl" % args.runname)
@@ -583,6 +597,8 @@ def main() -> None:
     optimizer = optim.SGD(model.parameters(), lr=args.lr, momentum=0.9, weight_decay=5e-4)
 
     with open(log_path, "w", encoding="utf-8") as log:
+        log.write(json.dumps({"source_provenance": provenance, "arguments": vars(args)},
+                             sort_keys=True, allow_nan=False) + "\n")
         log.write("run_type=black_box_codeword_training\n")
         if args.replay_mode == "none":
             log.write("training_schedule=mixed_fixed_budget replay_mode=none replay_used=false wm_bn_policy=freeze_bn_stats\n")
@@ -650,11 +666,19 @@ def main() -> None:
             "wm_budget": args.wm_budget,
             **margin_config,
         })
+        stats["finite_losses"] = require_finite_losses(stats)
         epoch_records.append(stats)
         with open(log_path, "a", encoding="utf-8") as log:
-            log.write(json.dumps(stats, sort_keys=True) + "\n")
+            log.write(json.dumps(stats, sort_keys=True, allow_nan=False) + "\n")
 
     checkpoint = {
+        "source_provenance": provenance,
+        "arguments": vars(args),
+        "seed": args.seed,
+        "batch_size": args.batch_size,
+        "epoch_records": epoch_records,
+        "actual_wm_samples_total": sum(r["n_wm_samples"] for r in epoch_records),
+        "finite_losses": all(r["finite_losses"] for r in epoch_records),
         "net": model,
         "run_type": "black_box_codeword",
         "stage": args.stage,
@@ -701,6 +725,13 @@ def main() -> None:
         })
     torch.save(checkpoint, checkpoint_path)
     ledger = {
+        "source_provenance": provenance,
+        "arguments": vars(args),
+        "seed": args.seed,
+        "batch_size": args.batch_size,
+        "stage_epochs": args.stage_epochs,
+        "actual_wm_samples_total": sum(r["n_wm_samples"] for r in epoch_records),
+        "finite_losses": all(r["finite_losses"] for r in epoch_records),
         "run_type": "black_box_codeword",
         "runname": args.runname,
         "checkpoint": os.path.abspath(checkpoint_path),
@@ -752,7 +783,7 @@ def main() -> None:
             ],
         })
     with open(ledger_path, "a", encoding="utf-8") as ledger_file:
-        ledger_file.write(json.dumps(ledger, sort_keys=True) + "\n")
+        ledger_file.write(json.dumps(ledger, sort_keys=True, allow_nan=False) + "\n")
     print("Checkpoint saved: %s" % checkpoint_path)
     print("Log saved: %s" % log_path)
     print("Ledger saved: %s" % ledger_path)

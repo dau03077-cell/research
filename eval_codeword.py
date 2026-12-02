@@ -11,8 +11,14 @@ import argparse
 import collections
 import json
 import os
+from helpers.codeword_run_audit import source_record, sha256_file, reserve_new_directories
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+from codeword_decision import (
+    DECISION_RULES, EVALUATOR_VERSION, decide_identity,
+    score_identity_decision, summarize_trials,
+)
 
 from helpers.codeword_protocol import (
     calibrate_distance_threshold,
@@ -189,27 +195,20 @@ def _position_diagnostics(
 
 def _candidate_result(observed: Sequence[int], entry: Mapping[str, Any], legal_entries,
                       calibration: Mapping[str, Any],
-                      position_predictions: Sequence[int] | None = None) -> dict[str, Any]:
+                      position_predictions: Sequence[int] | None = None,
+                      active_identity_prefix: Sequence[str] | None = None,
+                      *, true_identity: str | None = None) -> dict[str, Any]:
     expected = list(entry["codeword"])
     if position_predictions is None:
         position_predictions = list(observed)
     diagnostics = _position_diagnostics(position_predictions, expected)
     observed = diagnostics["observed_codeword"]
-    nearest = nearest_codeword(observed, legal_entries)
+    if active_identity_prefix is None:
+        raise ValueError("explicit active identity scope is required")
+    decision = decide_identity(observed, legal_entries, active_identity_prefix, calibration)
+    truth = score_identity_decision(decision, true_identity)
     distance_expected = hamming_distance(observed, expected)
-    distance_based_acceptance = (
-        nearest["nearest_identity"] == entry["identity"]
-        and not nearest["ambiguous"]
-        and is_codeword_member(nearest["distance"], calibration)
-    )
     exact_codeword_match = list(observed) == expected
-    # The commitment is not recoverable from class labels; exact codeword
-    # equality is the strongest black-box evidence available here.  Keep the
-    # fields separate so a near codeword is never reported as final attribution.
-    commitment_match = bool(exact_codeword_match)
-    valid_attribution = bool(
-        distance_based_acceptance and exact_codeword_match and commitment_match
-    )
     return {
         "identity": entry["identity"],
         "stage": int(entry["stage"]),
@@ -219,17 +218,15 @@ def _candidate_result(observed: Sequence[int], entry: Mapping[str, Any], legal_e
         "symbol_accuracy": symbol_accuracy(observed, expected),
         "ser": 1.0 - symbol_accuracy(observed, expected),
         "hamming_distance": distance_expected,
-        "distance_to_nearest_legal": nearest["distance"],
-        "nearest_identity": nearest["nearest_identity"],
-        "ambiguous_nearest": nearest["ambiguous"],
-        "distance_based_acceptance": bool(distance_based_acceptance),
+        **decision,
+        **truth,
         "exact_codeword_match": bool(exact_codeword_match),
-        "commitment_match": bool(commitment_match),
-        "valid_attribution": valid_attribution,
+        "commitment_match": None,
+        "valid_attribution": decision["single_identity_accepted"],
         # Backward-compatible field: accepted means distance acceptance only.
-        # Consumers requiring attribution must use valid_attribution.
-        "accepted": bool(distance_based_acceptance),
-        "exact_stage_commitment_match": bool(commitment_match),
+        # Prefer single_identity_accepted; neither field proves authorization.
+        "accepted": decision["distance_based_acceptance"],
+        "exact_stage_commitment_match": None,
         "position_predictions": diagnostics["position_predictions"],
         "position_prediction_histograms": diagnostics["position_prediction_histograms"],
         "position_accuracy": diagnostics["position_accuracy"],
@@ -277,7 +274,8 @@ def evaluate_codeword_observations(
             if candidate_position_predictions is not None else None
         )
         candidate_results.append(_candidate_result(
-            observed, entry, legal, calibration, raw_predictions
+            observed, entry, legal, calibration, raw_predictions,
+            [item["identity"] for item in active], true_identity=entry["identity"],
         ))
     by_identity = {row["identity"]: row for row in candidate_results}
 
@@ -290,40 +288,18 @@ def evaluate_codeword_observations(
             mt_decoy_position_predictions.get(entry["identity"])
             if mt_decoy_position_predictions is not None else None
         )
-        if raw_predictions is None:
-            raw_predictions = list(observed)
-        diagnostics = _position_diagnostics(raw_predictions, entry["codeword"])
-        observed = diagnostics["observed_codeword"]
-        nearest = nearest_codeword(observed, legal)
-        distance_based_acceptance = is_codeword_member(nearest["distance"], calibration) and not nearest["ambiguous"]
-        exact_codeword_match = False
-        commitment_match = False
-        decoy_results.append({
-            "identity": entry["identity"],
-            "expected_codeword": list(map(int, entry["codeword"])),
-            "observed_codeword": list(map(int, observed)),
-            "predictions": list(map(int, observed)),
-            # Distance is to the nearest legal expected codeword, never None.
-            "distance": nearest["distance"],
-            "hamming_distance": nearest["distance"],
-            "distance_to_nearest_legal": nearest["distance"],
-            "nearest_identity": nearest["nearest_identity"],
-            "ambiguous_nearest": nearest["ambiguous"],
-            "distance_based_acceptance": bool(distance_based_acceptance),
-            "exact_codeword_match": exact_codeword_match,
-            "commitment_match": commitment_match,
-            "valid_attribution": False,
-            "accepted": bool(distance_based_acceptance),
-            "position_predictions": diagnostics["position_predictions"],
-            "position_prediction_histograms": diagnostics["position_prediction_histograms"],
-            "position_accuracy": diagnostics["position_accuracy"],
-            "position_index_base": diagnostics["position_index_base"],
-            "human_position_base": diagnostics["human_position_base"],
-        })
+        row = _candidate_result(
+            observed, entry, legal, calibration, raw_predictions,
+            [item["identity"] for item in active], true_identity=None,
+        )
+        # Legacy decoy distances refer to the nearest legal code, not decoy truth.
+        row["distance"] = row["distance_to_nearest_legal"]
+        row["hamming_distance"] = row["distance"]
+        decoy_results.append(row)
 
     exact_matches = {
         entry["identity"]: bool(by_identity.get(entry["identity"], {}).get(
-            "exact_codeword_match", False
+            "correct_identity_recovery", False
         )) for entry in active
     }
     if observed_order is None:
@@ -333,19 +309,22 @@ def evaluate_codeword_observations(
         ]
     expected_order = [entry["identity"] for entry in active]
     chain = validate_chain_observation(observed_order, expected_order, exact_matches)
+    chain["exact_registered_codewords"] = chain.pop("exact_stage_commitments")
+    chain["evidence_scope"] = "known_order_registered_prefix_recovery_only"
+    chain["cryptographic_binding_status"] = "unverified"
 
     active_accepts = [bool(by_identity.get(entry["identity"], {}).get("distance_based_acceptance", False)) for entry in active]
-    active_valid = [bool(by_identity.get(entry["identity"], {}).get("valid_attribution", False)) for entry in active]
+    active_valid = [bool(by_identity.get(entry["identity"], {}).get("correct_identity_recovery", False)) for entry in active]
     inactive_accepts = [bool(by_identity.get(entry["identity"], {}).get("distance_based_acceptance", False)) for entry in inactive if entry["identity"] in by_identity]
     decoy_accepts = [row["distance_based_acceptance"] for row in decoy_results]
     decoy_valid_attributions = [row["valid_attribution"] for row in decoy_results]
     latest = active[-1]["identity"] if active else None
     latest_ok = bool(
-        latest and by_identity.get(latest, {}).get("valid_attribution", False)
+        latest and by_identity.get(latest, {}).get("correct_identity_recovery", False)
         and chain["ordered_recovery_available"]
     )
     if latest_ok:
-        final_attribution_status = "valid_attribution_accepted"
+        final_attribution_status = "registered_prefix_recovered_crypto_unverified"
     elif chain["chain_status"] == "chain_anomaly_rejected":
         final_attribution_status = "chain_anomaly_rejected"
     else:
@@ -353,6 +332,12 @@ def evaluate_codeword_observations(
     illegal_total = len(inactive_accepts) + len(decoy_accepts)
     illegal_rejected = (len(inactive_accepts) - sum(inactive_accepts)) + (len(decoy_accepts) - sum(decoy_accepts))
     return {
+        "evaluator_version": EVALUATOR_VERSION,
+        "decision_rules": DECISION_RULES,
+        "decision_metrics": summarize_trials(candidate_results, decoy_results),
+        "cryptographic_binding_status": "unverified",
+        "full_chain_false_attribution_rate": None,
+        "full_chain_test_count": 0,
         "protocol": manifest["protocol"],
         "q": int(manifest["q"]),
         "length": int(manifest["length"]),
@@ -376,7 +361,8 @@ def evaluate_codeword_observations(
         "legal_identity_acceptance_rate": (sum(active_accepts) / len(active_accepts) if active_accepts else 0.0),
         "legal_valid_attribution_rate": (sum(active_valid) / len(active_valid) if active_valid else 0.0),
         "complete_prefix_recovery_rate": 1.0 if chain["ordered_recovery_available"] else 0.0,
-        "latest_authorized_holder_identification_rate": 1.0 if latest_ok else 0.0,
+        "latest_authorized_holder_identification_rate": None,
+        "latest_registered_identity_prefix_recovery_rate": 1.0 if latest_ok else 0.0,
         "illegal_prefix_rejection_rate": (illegal_rejected / illegal_total if illegal_total else 1.0),
         "decoy_fpr": (sum(decoy_accepts) / len(decoy_accepts) if decoy_accepts else 0.0),
         "decoy_valid_attribution_rate": (
@@ -393,8 +379,11 @@ def evaluate_codeword_observations(
         "chain_status": chain["chain_status"],
         "acceptance_semantics": {
             "accepted": "distance_based_acceptance (legacy compatibility)",
-            "valid_attribution": "distance_based_acceptance AND exact_codeword_match AND commitment_match",
-            "commitment_match_source": "class-label-only exact codeword proxy; cryptographic commitment is not observable from top-1 labels",
+            "valid_attribution": "legacy alias of single_identity_accepted; not cryptographic proof or full-chain attribution",
+            "exact_codeword_match": "diagnostic equality to source expected code; decision uses unique_exact_legal_match",
+            "commitment_match_source": "unverified; top-1 labels cannot verify cryptographic binding",
+            "legal_valid_attribution_rate": "active legal correct identity recovery under output decision",
+            "decoy_valid_attribution_rate": "legacy alias of measured decoy single-identity false acceptance",
         },
         "chain": chain,
         "feature_prototype_used_as_evidence": False,
@@ -444,20 +433,23 @@ def write_codeword_artifact(
         "- Clean test accuracy Mt: %s" % result.get("clean_accuracy_mt"),
         "- Clean accuracy delta (Mt-M0): %s" % result.get("clean_accuracy_delta"),
         "- Query exact recovery: %s" % candidate.get("exact_codeword_match"),
-        "- Query commitment match: %s" % candidate.get("commitment_match"),
-        "- Query valid attribution: %s" % candidate.get("valid_attribution"),
+        "- Cryptographic binding: unverified",
+        "- Query single-identity acceptance: %s" % candidate.get("single_identity_accepted"),
         "- Final attribution status: `%s`" % result.get("final_attribution_status"),
         "- Distance-based decoy FPR: %s" % result.get("decoy_fpr"),
-        "- Decoy valid attribution rate: %s" % result.get("decoy_valid_attribution_rate"),
+        "- Decoy single-identity false acceptance rate: %s" % result.get("decoy_valid_attribution_rate"),
+        "- Full-chain false attribution: not tested (null)",
         "",
         "## 限制",
-        "M0 distance threshold 退化（threshold=%s，degenerate_null=%s）；不能将 distance-based FPR 解释为最终误归因率。"
+        "M0 distance threshold 状态（threshold=%s，degenerate_null=%s）；不能将 distance-based FPR 解释为最终误归因率。"
         % (threshold.get("threshold"), threshold.get("degenerate_null")),
+        "身份接受仅表示注册代码字精确匹配且位于当前激活范围；未验证密码学绑定或完整链错误归因。",
         "",
     ])
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    with path.open("x", encoding="utf-8") as handle:
+        handle.write(text)
     return str(path)
 
 
@@ -534,6 +526,7 @@ def main() -> None:
     )
     parser.add_argument("--membership-fpr", type=float, default=0.05)
     parser.add_argument("--out-dir", default="./results_codeword")
+    parser.add_argument("--require-new-output-dir", action="store_true")
     parser.add_argument("--runname", default="codeword_eval")
     parser.add_argument("--epoch", type=int, default=None,
                         help="training epoch recorded in optional artifact")
@@ -543,16 +536,37 @@ def main() -> None:
                         help="write artifacts/<runname>_summary.md")
     args = parser.parse_args()
 
+    output = Path(args.out_dir) / ("%s.json" % args.runname)
+    artifact_path = Path("artifacts") / (args.runname + "_summary.md")
+    for path in ([output, artifact_path] if args.write_artifact else [output]):
+        if path.exists():
+            raise FileExistsError("refusing to overwrite historical output: %s" % path)
+    provenance = source_record()
+    if args.require_new_output_dir:
+        reserve_new_directories([args.out_dir])
+
     import torch
     import torch.nn as nn
     from helpers.codeword_loader import get_codeword_loader
     from trainer_multi import test_clean
 
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    validate_manifest(manifest)
+    manifest_hash = sha256_file(args.manifest)
+    m0_hash = sha256_file(args.m0_checkpoint)
+    if m0_hash != manifest["parent_hash"]:
+        raise ValueError("evaluation M0 SHA256 differs from manifest parent_hash")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     m0 = _load_model(args.m0_checkpoint, device)
     mt = _load_model(args.checkpoint, device)
     mt_metadata = _load_checkpoint_metadata(args.checkpoint)
+    if args.require_new_output_dir:
+        if mt_metadata.get("manifest_sha256") != manifest_hash:
+            raise ValueError("checkpoint/manifest SHA256 mismatch")
+        if mt_metadata.get("stage") != args.stage:
+            raise ValueError("checkpoint/evaluation stage mismatch")
+        if args.stage == 1 and mt_metadata.get("base_checkpoint_sha256") != m0_hash:
+            raise ValueError("stage 1 checkpoint parent differs from evaluation M0")
     entries = [dict(item) for item in manifest["entries"]]
     legal = [entry for entry in entries if entry["kind"] == "legal"]
     decoys = [entry for entry in entries if entry["kind"] == "decoy"]
@@ -637,13 +651,32 @@ def main() -> None:
         clean_accuracy_mt=clean_accuracy_mt,
     )
     result["samples_per_position"] = samples_per_position
+    result["source_provenance"] = provenance
+    result["training_source_provenance"] = mt_metadata.get("source_provenance")
+    result["input_provenance"] = {
+        "checkpoint": str(Path(args.checkpoint).resolve()),
+        "checkpoint_sha256": sha256_file(args.checkpoint),
+        "m0_checkpoint": str(Path(args.m0_checkpoint).resolve()),
+        "m0_sha256": m0_hash, "manifest_sha256": manifest_hash,
+        "arguments": vars(args),
+    }
+    result["raw_top1_predictions"] = {
+        "candidate_query": raw_candidate_predictions,
+        "m0_decoy": raw_m0_decoy_predictions,
+        "candidate_decoy": raw_mt_decoy_predictions,
+    }
+    result["training_run_audit"] = {
+        key: mt_metadata.get(key) for key in (
+            "stage_epochs", "seed", "batch_size", "actual_wm_samples_total",
+            "finite_losses", "epoch_records",
+        )
+    }
     result["samples_per_position_source"] = "query_and_decoy_filesystem_contract"
     result["replay_mode"] = mt_metadata.get("replay_mode", "none")
     result["replay_used"] = bool(mt_metadata.get("replay_used", False))
-    result["active_identity_prefix"] = mt_metadata.get(
-        "active_identity_prefix",
-        [entry["identity"] for entry in legal if int(entry["stage"]) <= int(args.stage)],
-    )
+    recorded_prefix = mt_metadata.get("active_identity_prefix")
+    if recorded_prefix is not None and recorded_prefix != result["active_identity_prefix"]:
+        raise ValueError("checkpoint active prefix differs from evaluated manifest/stage")
     result["wm_budget"] = mt_metadata.get(
         "wm_budget", mt_metadata.get("wm_budget_per_epoch")
     )
@@ -653,8 +686,8 @@ def main() -> None:
         "margin_enabled", result["margin_weight"] > 0.0
     ))
     os.makedirs(args.out_dir, exist_ok=True)
-    output = Path(args.out_dir) / ("%s.json" % args.runname)
-    output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with output.open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n")
     print("JSON -> %s" % output)
     if args.write_artifact:
         artifact_path = Path("artifacts") / (args.runname + "_summary.md")

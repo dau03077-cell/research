@@ -1,0 +1,847 @@
+--- parent/audit_candidates.py
++++ alexnet/audit_candidates.py
+@@ -0,0 +1,61 @@
++"""Read-only local model inventory. No forwards; no private key files opened."""
++import hashlib
++import json
++from pathlib import Path
++import torch
++
++OUT=Path(__file__).resolve().parent/'audit'
++ROOT=Path(__file__).resolve().parents[2]
++FED=ROOT.parent/'FedIPR'
++
++def sha(p):
++    h=hashlib.sha256()
++    with p.open('rb') as f:
++        for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
++    return h.hexdigest()
++
++def main():
++    rows=[]
++    for root in (ROOT,FED):
++        for p in sorted(root.rglob('*')):
++            if not p.is_file() or p.suffix not in ('.pth','.pt','.t7','.ckpt'):continue
++            if any(v.startswith('.') or v in ('site-packages','_validation_env','private') for v in p.relative_to(root).parts):continue
++            if 'implementations/continual_codeword_alexnet' in p.as_posix():continue
++            before=sha(p)
++            row=dict(path=str(p),bytes=p.stat().st_size,sha256=before)
++            try:
++                raw=torch.load(p,map_location='cpu',weights_only=True)
++                state=raw.get('state_dict',raw.get('net',raw)) if isinstance(raw,dict) else None
++                if not isinstance(state,dict):raise ValueError('not a tensor state dict')
++                tensors={k:v for k,v in state.items() if isinstance(v,torch.Tensor)}
++                if 'classifier.weight' in tensors:
++                    row['architecture']='AlexNet-like state_dict'
++                    row['classifier_shape']=list(tensors['classifier.weight'].shape)
++                    row['passport_bn_layers']=[k for k in tensors if k.endswith('bn.running_mean')]
++                elif 'linear.weight' in tensors:
++                    row['architecture']='ResNet-like state_dict';row['classifier_shape']=list(tensors['linear.weight'].shape)
++                else:row['architecture']='registered asset or unknown state layout'
++                row['metadata_fields']=[k for k in raw if k!='state_dict'] if isinstance(raw,dict) and 'state_dict' in raw else []
++                # Only public provenance fields, never entire checkpoint/RNG/key values.
++                for key in ('stage','global_round','model_name','architecture','task'):
++                    if isinstance(raw,dict) and isinstance(raw.get(key),(str,int,float,bool)):row['recorded_'+key]=raw[key]
++            except Exception as exc:
++                row['architecture']='not inspected by restricted tensor loader'
++                row['safe_load_status']=type(exc).__name__ # no unsafe unpickling fallback
++            row['unwatermarked_eligibility']='REJECT: no reviewed architecture-compatible clean provenance'
++            if p.name=='M0.pth':row['unwatermarked_eligibility']='REJECT: shared M0 sidecar identifies WatermarkNN PreAct ResNet18'
++            elif any(v in p.parts for v in ('runs','outputs_continual_formal','outputs')):
++                row['unwatermarked_eligibility']='REJECT: FedIPR watermark training output, not clean M0'
++            elif 'training' in p.parts or 'checkpoint' in p.parts:
++                row['unwatermarked_eligibility']='REJECT: no clean AlexNet provenance; historical WatermarkNN model/asset'
++            row['unchanged_after_read']=sha(p)==before
++            rows.append(row)
++    side=FED/'shared/M0.pth.json';meta=json.loads(side.read_text(encoding='utf-8'))
++    result=dict(roots_searched=[str(ROOT),str(FED)],checkpoints=rows,
++                shared_m0_sidecar=dict(path=str(side),sha256=sha(side),model=meta['model_info']['model'],
++                                       original_sha256=meta['original_sha256'],cleanliness=meta['cleanliness']),
++                accepted_alexnet_m0=None,training_performed=False,model_forward=False)
++    with (OUT/'M0_SEARCH.json').open('x',encoding='utf-8') as f:json.dump(result,f,indent=2,ensure_ascii=False)
++    print('Checkpoint candidates:',len(rows),'accepted clean AlexNet M0: 0; source bytes unchanged:',all(r['unchanged_after_read'] for r in rows))
++
++if __name__=='__main__':main()
+--- parent/configs/k3.json
++++ alexnet/configs/k3.json
+@@ -30,5 +30,7 @@
+     "final_query",
+     "unregistered_query"
+   ],
+-  "unregistered_keys": 3
++  "unregistered_keys": 3,
++  "experiment": "continual_codeword_alexnet_k3_20261009_v1",
++  "architecture": "fedipr-ext3200-cifar-alexnet-passport456-v1"
+ }
+--- parent/configs/technical.json
++++ alexnet/configs/technical.json
+@@ -30,5 +30,7 @@
+     "final_query",
+     "unregistered_query"
+   ],
+-  "unregistered_keys": 3
++  "unregistered_keys": 3,
++  "experiment": "continual_codeword_alexnet_k3_20261009_v1",
++  "architecture": "fedipr-ext3200-cifar-alexnet-passport456-v1"
+ }
+--- parent/method/common.py
++++ alexnet/method/common.py
+@@ -5,7 +5,7 @@
+ from pathlib import Path
+ 
+ VERSION = 'continual-codeword-proxy-v1'
+-M0_SHA = 'd21b9e5a9d05d70249c68371399be14ebfa1e973d1541419378f5bd9e918fbfc'
++EXPERIMENT = 'continual_codeword_alexnet_k3_20261009_v1'
+ SOURCE = Path(__file__).resolve().parents[1]
+ 
+ 
+--- parent/method/core.py
++++ alexnet/method/core.py
+@@ -128,15 +128,10 @@
+ 
+ 
+ def load_model(path, device='cpu'):
+-    from models import ResNet18
+-    raw = torch.load(path, map_location='cpu', weights_only=False)
+-    candidate = raw.get('state_dict', raw.get('net', raw)) if isinstance(raw, dict) else raw
+-    if isinstance(candidate, nn.Module):
+-        if isinstance(candidate, nn.DataParallel):
+-            candidate = candidate.module
+-        state = candidate.state_dict()
+-    else:
+-        state = candidate
+-    model = ResNet18(num_classes=10)
+-    model.load_state_dict({k.removeprefix('module.'): v for k, v in state.items()}, strict=True)
+-    return model.to(device), raw if isinstance(raw, dict) else {}
++    from models.adapter import validate_state, ARCHITECTURE
++    raw = torch.load(path, map_location='cpu', weights_only=True)
++    require(isinstance(raw,dict), 'Tensor checkpoint mapping required')
++    if 'architecture' in raw:
++        require(raw['architecture'] == ARCHITECTURE,'Checkpoint architecture mismatch')
++    model = validate_state(raw.get('state_dict',raw))
++    return model.to(device), raw if 'state_dict' in raw else {}
+--- parent/method/m0.py
++++ alexnet/method/m0.py
+@@ -0,0 +1,34 @@
++"""Fail-closed M0 provenance contract, separate from the immutable source bundle."""
++from pathlib import Path
++import re
++from models import ARCHITECTURE
++from .common import require,read,sha,state_sha
++from .core import load_model,MEAN,STD
++
++def validate_m0(contract_path):
++    contract_path=Path(contract_path).resolve()
++    c=read(contract_path)
++    require(c.get('status')=='reviewed_clean_m0','BLOCKED: no reviewed clean AlexNet M0; proposal requires user confirmation')
++    require(c.get('architecture')==ARCHITECTURE,'M0 architecture provenance mismatch')
++    require(c.get('owner_attests_unwatermarked') is True,'Missing owner clean-model attestation')
++    require(c.get('watermark_training_presentations')==0,'Watermarked model cannot be M0')
++    require(c.get('normalization')==dict(mean=list(MEAN),std=list(STD)),
++            'M0 normalization differs: stop for explicit review; no silent preprocessing change')
++    require(c.get('dataset')=='CIFAR-10' and c.get('num_classes')==10 and c.get('input_shape')==[3,32,32],'M0 input/task provenance')
++    require(isinstance(c.get('review_note'),str) and c['review_note'].strip(),'Missing provenance review note')
++    require(isinstance(c.get('checkpoint_sha256'),str) and re.fullmatch('[0-9a-f]{64}',c['checkpoint_sha256']), 'Missing pinned M0 SHA256')
++    p=Path(c['checkpoint']).resolve()
++    require(p.is_file() and sha(p)==c['checkpoint_sha256'],'M0 missing/hash mismatch; no fallback')
++    evidence=c.get('evidence_sha256')
++    require(isinstance(evidence,dict) and evidence,'Clean training source/config/log evidence required')
++    require(set(c.get('required_evidence_roles',{}))=={'source','config','training_log','completion'},'Four M0 provenance evidence roles required')
++    for path in c['required_evidence_roles'].values():require(path in evidence,'Evidence role not hashed')
++    for path,expected in evidence.items():
++        require(Path(path).is_file() and sha(path)==expected,'M0 evidence missing/hash mismatch: '+path)
++    model,raw=load_model(p,'cpu')
++    require(not any(k in raw for k in ('stage','active_prefix','registry','passport_kwargs','global_round','trigger_manifest')),
++            'Watermark/stage provenance detected; not an approved clean M0')
++    return dict(contract_path=str(contract_path),contract_sha256=sha(contract_path),checkpoint=str(p),
++                checkpoint_sha256=c['checkpoint_sha256'],state_sha256=state_sha(model),architecture=ARCHITECTURE,
++                inputs={str(p):sha(p),str(contract_path):sha(contract_path),**evidence},
++                cleanliness='owner attestation plus inspected provenance; hash alone does not establish absence of watermark')
+--- parent/method/pipeline.py
++++ alexnet/method/pipeline.py
+@@ -7,7 +7,7 @@
+ import torch
+ from torch import nn
+ from torch.nn import functional as F
+-from .common import (M0_SHA, VERSION, SOURCE, require, sha, digest, canonical, read, write,
++from .common import (VERSION, EXPERIMENT, SOURCE, require, sha, digest, canonical, read, write,
+                      append, reserve, seal, verify, source_record, seed_all, environment, state_sha, tensor_sha)
+ from .core import (freeze, load_model, feature_logits, normalize_pixels, apply_patch, quantize,
+                    proxy_losses, trigger_step, mixed_update, make_optimizer)
+@@ -15,6 +15,8 @@
+                        codeword, png_bytes, decode, decide)
+ from .data import cifar_directory, CleanDataset, load_input, load_embed
+ from .legacy import make_uniform_replay_schedule
++from .m0 import validate_m0
++from models import ARCHITECTURE
+ 
+ FIXED = dict(seed=314159, epochs=120, batch=100, clean_per_epoch=50000, wm_per_epoch=1000,
+              mixed_steps=10, lr=.0001, momentum=.9, weight_decay=.0005, tau=.1,
+@@ -25,7 +27,8 @@
+ 
+ def config(path):
+     cfg = read(path)
+-    require(cfg['protocol'] == VERSION and cfg['K'] in (3, 5) and cfg['profile'] in ('full', 'technical'), 'Configuration schema')
++    require(cfg['protocol'] == VERSION and cfg['K'] == 3 and cfg['profile'] in ('full', 'technical'), 'Only AlexNet K=3 is supported')
++    require(cfg['experiment'] == EXPERIMENT and cfg['architecture'] == ARCHITECTURE, 'Experiment/architecture config mismatch')
+     expected = dict(FIXED)
+     if cfg['profile'] == 'technical':
+         expected.update(epochs=1, clean_per_epoch=1000, wm_per_epoch=100,
+@@ -48,7 +51,9 @@
+     require(cfg == header['config'], 'Run config changed')
+     private = read(run / 'private/keys.json')
+     require(sha(run / 'private/keys.json') == header['private_keys_sha256'], 'Private key artifact changed')
+-    require(sha(header['m0']) == M0_SHA, 'M0 file changed')
++    require(header['architecture'] == ARCHITECTURE and header['experiment'] == EXPERIMENT,'Wrong run architecture/experiment')
++    require(sha(header['m0']) == header['m0_sha256'], 'M0 file changed')
++    require(sha(header['m0_contract']['contract_path']) == header['m0_contract']['contract_sha256'],'M0 contract changed')
+     for path, expected in header['input_sha256'].items():
+         require(sha(path) == expected, 'Immutable source input changed: ' + path)
+     seed_all(cfg['parameters']['seed'])
+@@ -63,6 +68,9 @@
+     require(runtime['passed'] and runtime['skipped'] == 0 and runtime['source'] == source, 'Passing runtime tests required')
+     pre = read(preflight_record)
+     require(pre['passed'] and pre['source'] == source and pre['runtime_tests_sha256'] == sha(runtime_record), 'Matching preflight required')
++    m0_record = validate_m0(pre['m0_contract']['contract_path'])
++    require(m0_record == pre['m0_contract'], 'M0 provenance no longer matches preflight')
++    m0_hash = m0_record['checkpoint_sha256']
+     project = Path(project).resolve()
+     require(str(project) == pre['project'], 'Preflight project differs')
+     for path, expected in pre['inputs'].items():
+@@ -70,11 +78,12 @@
+     seed_all(FIXED['seed'])
+     require(environment(device) == pre['environment'], 'Preflight/runtime environment differs')
+     if cfg['profile'] == 'full':
+-        require(prerequisite is not None, 'Full run requires completed technical check (K3) / full K3 (K5)')
++        require(prerequisite is not None, 'Full run requires completed independent AlexNet K3 technical check')
+         previous = verify(prerequisite)
+         ph = read(Path(prerequisite) / 'run.json')
+         require(previous.get('chain_complete') is True and ph['source'] == source, 'Prerequisite chain/source')
+-        require(ph['config']['K'] == 3 and ph['config']['profile'] == ('technical' if cfg['K'] == 3 else 'full'), 'Wrong prerequisite profile')
++        require(ph['config']['K'] == 3 and ph['config']['profile'] == 'technical', 'Wrong prerequisite profile')
++        require(ph['architecture'] == ARCHITECTURE and ph['m0_sha256'] == m0_hash and ph['m0_contract'] == m0_record,'Technical prerequisite M0/architecture mismatch')
+         gate = dict(path=str(Path(prerequisite).resolve()), complete_sha256=sha(Path(prerequisite) / 'complete.json'))
+     else:
+         gate = None
+@@ -95,15 +104,16 @@
+         keys[identity] = key
+         words.append(word)
+         # Protocol commitment chain is intentionally distinct from actual model inheritance.
+-        commitment = digest(canonical([VERSION, prev, identity, M0_SHA, digest(bytes.fromhex(key)), word]))
++        commitment = digest(canonical([VERSION, prev, identity, m0_hash, digest(bytes.fromhex(key)), word]))
+         registry.append(dict(identity=identity, stage=i + 1, codeword=word, key_fingerprint=digest(bytes.fromhex(key)),
+-                             previous_commitment=prev, protocol_parent_hash=M0_SHA, commitment=commitment))
++                             previous_commitment=prev, protocol_parent_hash=m0_hash, commitment=commitment))
+         prev = commitment
+     private = dict(legal=keys, unregistered={'unknown_%d' % i: secrets.token_hex(32) for i in range(cfg['unregistered_keys'])})
+     write(run / 'private/keys.json', private)
+     os.chmod(run / 'private/keys.json', 0o600)
+     write(run / 'config.json', cfg)
+-    header = dict(version=VERSION, run_id=run_id, project=str(project), m0=pre['m0'], m0_sha256=M0_SHA,
++    header = dict(version=VERSION, experiment=EXPERIMENT, architecture=ARCHITECTURE, m0_contract=m0_record,
++                  run_id=run_id, project=str(project), m0=pre['m0'], m0_sha256=m0_hash,
+                   cifar_directory=pre['cifar_directory'], config=cfg, config_sha256=digest(canonical(cfg)),
+                   source=source, registry=registry, rule=RULE, rule_sha256=RULE_SHA,
+                   private_keys_sha256=sha(run / 'private/keys.json'), environment=environment(device),
+@@ -142,15 +152,15 @@
+     require(state_sha(model) == before, 'Reference encoder changed')
+     load_checked_run(run, device)
+     torch.save(torch.stack(proxies), out / 'clean_proxies.pt')
+-    seal(out, model_sha256=M0_SHA, model_state_sha256=before, reference_forward_presentations=10 * count,
++    seal(out, model_sha256=header['m0_sha256'], model_state_sha256=before, reference_forward_presentations=10 * count,
+          indices=indices, proxies_sha256=sha(out / 'clean_proxies.pt'))
+ 
+ 
+ def parent(run, header, stage):
+     require(1 <= stage <= header['config']['K'], 'Stage out of range')
+     if stage == 1:
+-        require(sha(header['m0']) == M0_SHA, 'Stage1 must start from original M0')
+-        return Path(header['m0']), M0_SHA
++        require(sha(header['m0']) == header['m0_sha256'], 'Stage1 must start from verified AlexNet M0')
++        return Path(header['m0']), header['m0_sha256']
+     previous = run / ('stage_%d' % (stage - 1))
+     verify(previous / 'evaluation')
+     rec = verify(previous / 'training')
+@@ -358,6 +368,7 @@
+     reserve(out)
+     model, metadata = load_model(parent_file, device)
+     if stage > 1:
++        require(metadata['architecture'] == ARCHITECTURE and metadata['experiment'] == EXPERIMENT, 'Parent model architecture/experiment mismatch')
+         require(metadata['stage'] == stage - 1 and metadata['run_id'] == header['run_id'] and
+                 metadata['config_sha256'] == header['config_sha256'] and metadata['source'] == header['source'], 'Parent metadata lineage mismatch')
+         require(metadata['active_prefix'] == ['id_%d' % i for i in range(stage - 1)], 'Parent active prefix')
+@@ -424,7 +435,8 @@
+     require(tensor_sha(bank) == bank_hash and not bank.requires_grad, 'Embedding altered proxies')
+     for relative, expected in asset_hashes.items():
+         require(sha(run / relative) == expected, 'Frozen file changed')
+-    payload = dict(state_dict={k:v.detach().cpu() for k,v in model.state_dict().items()}, stage=stage, run_id=header['run_id'],
++    payload = dict(architecture=ARCHITECTURE, experiment=EXPERIMENT,
++                   state_dict={k:v.detach().cpu() for k,v in model.state_dict().items()}, stage=stage, run_id=header['run_id'],
+                    active_prefix=active, base_checkpoint_sha256=parent_hash, config_sha256=header['config_sha256'],
+                    source=header['source'], asset_sha256=asset_hashes, registry=header['registry'][:stage])
+     torch.save(payload, out / 'final.pt')
+--- parent/models/__init__.py
++++ alexnet/models/__init__.py
+@@ -1 +1 @@
+-from .resnet import *
++from .adapter import ContinualAlexNet, ARCHITECTURE, FEATURE_DIM, FLAGS
+--- parent/models/adapter.py
++++ alexnet/models/adapter.py
+@@ -0,0 +1,45 @@
++"""Interface only. Original ext3200 AlexNet and blocks are copied byte-for-byte."""
++import torch
++from .alexnet import AlexNet
++
++ARCHITECTURE='fedipr-ext3200-cifar-alexnet-passport456-v1'
++FEATURE_DIM=4096
++FLAGS={'0':{'flag':False},'2':{'flag':False},'4':{'flag':True},'5':{'flag':True},'6':{'flag':True}}
++
++class ContinualAlexNet(AlexNet):
++    feature_dim=FEATURE_DIM
++    architecture=ARCHITECTURE
++
++    def __init__(self):
++        # Flag selection matches historical construct_passport_kwargs exactly.
++        # b/M signature tensors are not used by AlexNet.__init__/forward.
++        super().__init__(3,10,FLAGS)
++
++    def extract_features(self,x):
++        for block in self.features:x=block(x)
++        return x.view(x.size(0),-1)
++
++    @property
++    def linear(self):
++        # Non-registered alias: no duplicate linear.* parameters/state_dict keys.
++        return self.classifier
++
++def validate_state(state):
++    if not isinstance(state,dict) or not state or not all(isinstance(v,torch.Tensor) for v in state.values()):
++        raise ValueError('Expected tensor state_dict; serialized models are not accepted')
++    if any(k.startswith('module.') for k in state):
++        if not all(k.startswith('module.') for k in state):raise ValueError('Mixed DataParallel prefixes')
++        state={k.removeprefix('module.'):v for k,v in state.items()}
++    model=ContinualAlexNet()
++    expected=model.state_dict()
++    if set(state)!=set(expected):raise ValueError('AlexNet strict tensor names differ (ResNet/torchvision/unapproved architecture rejected)')
++    for key,value in expected.items():
++        if state[key].shape!=value.shape or state[key].dtype!=value.dtype:raise ValueError('AlexNet tensor shape/dtype mismatch: '+key)
++        if not bool(torch.isfinite(state[key]).all()):raise ValueError('Nonfinite checkpoint: '+key)
++    # Passport blocks expose the SAME convolution parameter through two keys.
++    # strict=True alone would not reject conflicting values loaded in succession.
++    for idx in (4,5,6):
++        if not torch.equal(state[f'features.{idx}.weight'],state[f'features.{idx}.conv.weight']):
++            raise ValueError('Conflicting shared convolution aliases')
++    model.load_state_dict(state,strict=True)
++    return model
+--- parent/models/alexnet.py
++++ alexnet/models/alexnet.py
+@@ -0,0 +1,47 @@
++import torch
++import torch.nn as nn
++from models.layers.conv2d import ConvBlock
++from models.layers.passportconv2d_private import PassportPrivateBlock
++
++class AlexNet(nn.Module):
++
++    def __init__(self, in_channels, num_classes, passport_kwargs):
++        super().__init__()
++        maxpoolidx = [1, 3, 7]
++        layers = []
++        inp = in_channels
++        oups = {
++            0: 64,
++            2: 192,
++            4: 384,
++            5: 256,
++            6: 256
++        }
++        kp = {
++            0: (5, 2),
++            2: (5, 2),
++            4: (3, 1),
++            5: (3, 1),
++            6: (3, 1)
++        }
++        for layeridx in range(8):
++            if layeridx in maxpoolidx:
++                layers.append(nn.MaxPool2d(2, 2))
++            else:
++                k = kp[layeridx][0]
++                p = kp[layeridx][1]
++                if passport_kwargs[str(layeridx)]['flag']:
++                    layers.append(PassportPrivateBlock(inp, oups[layeridx], k, 1, p))
++                else:
++                    layers.append(ConvBlock(inp, oups[layeridx], k, 1, p))
++                inp = oups[layeridx]
++
++        self.features = nn.Sequential(*layers)
++        self.classifier = nn.Linear(4 * 4 * 256, num_classes)
++
++    def forward(self, x):
++        for m in self.features:
++            x = m(x)
++        x = x.view(x.size(0), -1)
++        x = self.classifier(x)
++        return x
+--- parent/models/layers/conv2d.py
++++ alexnet/models/layers/conv2d.py
+@@ -0,0 +1,32 @@
++import torch.nn as nn
++import torch.nn.init as init
++
++
++class ConvBlock(nn.Module):
++    def __init__(self, i, o, ks=3, s=1, pd=1, relu=True):
++        super().__init__()
++
++        self.conv = nn.Conv2d(i, o, ks, s, pd, bias= False)
++
++        # if bn == 'bn':
++        #     self.bn = nn.BatchNorm2d(o)
++        # else:
++        #     self.bn = None
++
++        if relu:
++            self.relu = nn.ReLU(inplace=True)
++        else:
++            self.relu = None
++
++        self.reset_parameters()
++
++    def reset_parameters(self):
++        init.kaiming_normal_(self.conv.weight, mode='fan_out', nonlinearity='relu')
++
++    def forward(self, x):
++        x = self.conv(x)
++        # if self.bn is not None:
++        #     x = self.bn(x)
++        if self.relu is not None:
++            x = self.relu(x)
++        return x
+--- parent/models/layers/passportconv2d_private.py
++++ alexnet/models/layers/passportconv2d_private.py
+@@ -0,0 +1,44 @@
++import random
++import numpy as np
++import torch
++import torch.nn as nn
++import torch.nn.init as init
++
++class PassportPrivateBlock(nn.Module):
++    def __init__(self, i, o, ks=3, s=1, pd=1):
++        super().__init__()
++
++        self.conv = nn.Conv2d(i, o, ks, s, pd, bias=False)
++        self.weight = self.conv.weight
++
++        self.init_scale(True)
++        self.init_bias(True)
++        self.bn = nn.BatchNorm2d(o, affine=False)
++        self.relu = nn.ReLU(inplace=True)
++        self.reset_parameters()
++
++    def init_bias(self, force_init=False):
++        if force_init:
++            self.bias = nn.Parameter(torch.Tensor(self.conv.out_channels).to(self.weight.device))
++            init.zeros_(self.bias)
++        else:
++            self.bias = None
++
++    def init_scale(self, force_init=False):
++        if force_init:
++            self.scale = nn.Parameter(torch.Tensor(self.conv.out_channels).to(self.weight.device))
++            init.ones_(self.scale)
++        else:
++            self.scale = None
++
++    def reset_parameters(self):
++        init.kaiming_normal_(self.weight, mode='fan_out', nonlinearity='relu')
++
++    def forward(self, x):
++
++        x = self.conv(x)
++        x = self.bn(x)
++
++        x = x * self.scale [None, :, None, None] + self.bias [None, :, None, None]
++        x = self.relu(x)
++        return x--- parent/run_continual.py
++++ alexnet/run_continual.py
+@@ -5,13 +5,12 @@
+ import time
+ import unittest
+ from pathlib import Path
+-from method.common import (M0_SHA, SOURCE, require, sha, read, write, reserve, source_record, environment, seed_all)
++from method.common import (SOURCE, require, sha, read, write, reserve, source_record, environment, seed_all)
+ 
+ 
+ def runtime_tests(output):
+     # Dependency/import errors are FAILURES, not skipped successful validation.
+-    from tests import test_runtime
+-    suite = unittest.defaultTestLoader.loadTestsFromModule(test_runtime)
++    suite = unittest.defaultTestLoader.discover(str(SOURCE/'tests'), pattern='test_*.py', top_level_dir=str(SOURCE))
+     result = unittest.TextTestRunner(verbosity=2).run(suite)
+     seed_all(314159)
+     record = dict(passed=result.wasSuccessful() and not result.skipped, tests_run=result.testsRun,
+@@ -22,10 +21,11 @@
+     require(record['passed'], 'Runtime tests failed; real experiment prohibited')
+ 
+ 
+-def preflight(project, device, tests, output):
++def preflight(project, device, tests, output, m0_contract):
+     import torch
+     from method.data import cifar_directory
+     from method.core import load_model
++    from method.m0 import validate_m0
+     project = Path(project).resolve()
+     record = read(tests)
+     require(record['passed'] and record['skipped'] == 0 and record['source'] == source_record(), 'Run matching CPU tests first')
+@@ -33,14 +33,14 @@
+     seed_all(314159)
+     for key in ('python','torch','torchvision','numpy','pillow','cuda'):
+         require(record['environment'][key] == environment('cpu')[key], 'Runtime test environment differs: ' + key)
++    m0_record = validate_m0(m0_contract)
+     require(device == 'cuda' and torch.cuda.is_available(), 'AutoDL CUDA required')
+-    m0 = project / 'checkpoint/model_nowm_smoke.t7'
+-    require(m0.is_file() and sha(m0) == M0_SHA, 'Original M0 SHA256 mismatch')
++    m0 = Path(m0_record['checkpoint'])
+     directory, inputs = cifar_directory(project / 'data/cifar-10-python/cifar-10-python')
+-    inputs[str(m0)] = M0_SHA
++    inputs.update(m0_record['inputs'])
+     model, _ = load_model(m0, 'cpu')
+-    require(model.linear.in_features == 512 and model.linear.out_features == 10, 'Expected PreAct ResNet18 classifier')
+-    write(output, dict(passed=True, project=str(project), m0=str(m0), m0_sha256=M0_SHA,
++    require(model.classifier.in_features == 4096 and model.classifier.out_features == 10, 'Expected exact ext3200 AlexNet classifier')
++    write(output, dict(passed=True, project=str(project), m0=str(m0), m0_sha256=m0_record['checkpoint_sha256'],m0_contract=m0_record,
+                        cifar_directory=str(directory), inputs=inputs, source=source_record(), environment=environment(device),
+                        runtime_tests_sha256=sha(tests), no_model_forward=True,
+                        no_experimental_images_generated=True, effectiveness_not_validated=True))
+@@ -57,6 +57,7 @@
+     parser.add_argument('--run')
+     parser.add_argument('--config')
+     parser.add_argument('--prerequisite')
++    parser.add_argument('--m0-contract', default=str(SOURCE/'M0_CONTRACT_BLOCKED.json'))
+     parser.add_argument('--stage', type=int)
+     args = parser.parse_args()
+     if args.command == 'test':
+@@ -64,7 +65,7 @@
+         return runtime_tests(args.output)
+     if args.command == 'preflight':
+         require(args.tests and args.output, '--tests and --output required')
+-        return preflight(args.project, args.device, args.tests, args.output)
++        return preflight(args.project, args.device, args.tests, args.output, args.m0_contract)
+     from method import pipeline
+     require(args.run, '--run required')
+     if args.command == 'init':
+--- parent/tests/test_alexnet.py
++++ alexnet/tests/test_alexnet.py
+@@ -0,0 +1,168 @@
++"""AlexNet integration and fail-closed provenance tests; synthetic tensors only."""
++import copy
++import json
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++import torch
++from torch import nn
++from torch.nn import functional as F
++from models import ContinualAlexNet, ARCHITECTURE
++from models.alexnet import AlexNet
++from models.adapter import FLAGS, validate_state
++from method.common import SOURCE, sha, read, write, state_sha, seal, verify
++from method.core import MEAN, STD, make_optimizer, mixed_update
++from method.m0 import validate_m0
++
++
++class AlexNetTests(unittest.TestCase):
++    def setUp(self):
++        torch.set_num_threads(2)
++        torch.manual_seed(9123)
++
++    def test_exact_ext3200_architecture_and_source(self):
++        provenance=read(SOURCE/'audit/BASELINE_PROVENANCE.json')
++        for name in ('models/alexnet.py','models/layers/conv2d.py','models/layers/passportconv2d_private.py'):
++            self.assertEqual(sha(SOURCE/name),provenance['fedipr_sources'][name])
++        original=AlexNet(3,10,FLAGS).eval()
++        adapted=ContinualAlexNet().eval()
++        adapted.load_state_dict(original.state_dict(),strict=True)
++        self.assertEqual(list(dict(original.named_parameters())),list(dict(adapted.named_parameters())))
++        self.assertEqual(original.state_dict().keys(),adapted.state_dict().keys())
++        self.assertFalse(any(k.startswith('linear.') for k in adapted.state_dict()))
++        with torch.no_grad():
++            x=torch.randn(3,3,32,32)
++            self.assertTrue(torch.equal(original(x),adapted(x)))
++            self.assertTrue(torch.equal(original(x),adapted.linear(adapted.extract_features(x))))
++
++    def test_strict_loading_rejects_incompatible_and_alias_conflicts(self):
++        state=ContinualAlexNet().state_dict()
++        self.assertEqual(state_sha(validate_state(state)),state_sha(validate_state({'module.'+k:v for k,v in state.items()})))
++        invalid=[{'linear.weight':torch.zeros(10,512)},
++                 {k:v for k,v in state.items() if k!='classifier.bias'},
++                 dict(state,**{'classifier.bias':torch.zeros(11)}),
++                 dict(state,**{'classifier.bias':state['classifier.bias'].double()}),
++                 dict(state,**{'classifier.bias':torch.full((10,),float('nan'))}),
++                 dict(state,**{'features.4.weight':state['features.4.weight']+1}),
++                 dict(state,**{'module.classifier.bias':state['classifier.bias']})]
++        for fixture in invalid:
++            with self.subTest(keys=len(fixture)), self.assertRaises(ValueError):validate_state(fixture)
++
++    def test_actual_alexnet_mixed_update_manual_equivalence_and_bn(self):
++        model=ContinualAlexNet(); manual=copy.deepcopy(model)
++        opt=make_optimizer(model); manual_opt=make_optimizer(manual)
++        bank=F.normalize(torch.randn(58,4096),dim=1)
++        before=state_sha(model)
++        x,wx=torch.randn(2,3,32,32),torch.randn(2,3,32,32)
++        y,wy,ids=torch.tensor([1,2]),torch.tensor([3,4]),torch.tensor([10,57])
++        events=[]
++        result=mixed_update(model,opt,(x,y),(wx,wy,ids),bank,lambda event,*_:events.append(event))
++        manual.train(); manual_opt.zero_grad()
++        clean=F.cross_entropy(manual(x),y)
++        bns=[m for m in manual.modules() if isinstance(m,nn.BatchNorm2d)]
++        for m in bns:m.eval()
++        f=manual.extract_features(wx); z=manual.classifier(f)
++        for m in bns:m.train()
++        u=F.normalize(f,dim=1); normalized_bank=F.normalize(bank,dim=1)
++        psp=F.cross_entropy(u@normalized_bank.T/.1,ids)
++        tpa=(u-normalized_bank[ids]).square().sum(1).mean()
++        competitor=z.clone();competitor.scatter_(1,wy[:,None],float('-inf'))
++        margin=(1-z.gather(1,wy[:,None]).squeeze(1)+competitor.max(1).values).clamp_min(0).mean()
++        loss=clean+F.cross_entropy(z,wy)+.1*psp+.1*tpa+.5*margin
++        loss.backward(); manual_opt.step()
++        self.assertAlmostEqual(result['total'],float(loss.detach()),places=5)
++        for k,v in model.state_dict().items():
++            self.assertTrue(torch.allclose(v,manual.state_dict()[k],atol=1e-7,rtol=1e-6),k)
++        self.assertNotEqual(state_sha(model),before)
++        self.assertEqual(events,['before_step','after_step'])
++        self.assertEqual(len(bns),3)
++        for m in model.modules():
++            if isinstance(m,nn.BatchNorm2d):self.assertEqual(m.num_batches_tracked.item(),1)
++        self.assertIsNone(bank.grad)
++        from method.pipeline import Top1Oracle
++        snapshot=state_sha(model)
++        Top1Oracle(model)(wx)
++        self.assertEqual(snapshot,state_sha(model))
++
++    def test_m0_contract_accepts_reviewed_synthetic_fixture_and_rejects_changes(self):
++        # Synthetic fixture validates contract mechanics, NOT any real clean M0.
++        with tempfile.TemporaryDirectory() as d:
++            root=Path(d); m0=root/'fixture.pt'
++            torch.save({'state_dict':ContinualAlexNet().state_dict(),'architecture':ARCHITECTURE},m0)
++            evidence={}
++            roles={}
++            for role in ('source','config','training_log','completion'):
++                p=root/(role+'.txt');p.write_text('synthetic unit-test fixture only')
++                evidence[str(p)]=sha(p);roles[role]=str(p)
++            c=dict(status='reviewed_clean_m0',architecture=ARCHITECTURE,owner_attests_unwatermarked=True,
++                   watermark_training_presentations=0,normalization=dict(mean=list(MEAN),std=list(STD)),
++                   dataset='CIFAR-10',num_classes=10,input_shape=[3,32,32],review_note='synthetic test only',
++                   checkpoint=str(m0),checkpoint_sha256=sha(m0),evidence_sha256=evidence,required_evidence_roles=roles)
++            contract=root/'contract.json';write(contract,c)
++            self.assertEqual(validate_m0(contract)['checkpoint_sha256'],sha(m0))
++            bad=[dict(c,status='unreviewed'),dict(c,watermark_training_presentations=1),
++                 dict(c,normalization=dict(mean=[0,0,0],std=[1,1,1])),dict(c,required_evidence_roles={}),
++                 dict(c,checkpoint_sha256='0'*64),dict(c,owner_attests_unwatermarked=False)]
++            for i,fixture in enumerate(bad):
++                p=root/f'bad_{i}.json';write(p,fixture)
++                with self.assertRaises(ValueError):validate_m0(p)
++            torch.save({'state_dict':ContinualAlexNet().state_dict(),'stage':2},m0)
++            c['checkpoint_sha256']=sha(m0);p=root/'watermarked.json';write(p,c)
++            with self.assertRaisesRegex(ValueError,'Watermark/stage'):validate_m0(p)
++
++    def test_missing_clean_m0_blocks_preflight_without_forward_or_output(self):
++        import run_continual as entry
++        with tempfile.TemporaryDirectory() as d:
++            root=Path(d);test=root/'tests.json';output=root/'preflight.json'
++            env={k:'synthetic' for k in ('python','torch','torchvision','numpy','pillow','cuda')}
++            write(test,dict(passed=True,skipped=0,source={},environment=env))
++            with patch.object(entry,'source_record',return_value={}),patch.object(entry,'environment',return_value=env), \
++                 patch.object(ContinualAlexNet,'forward',side_effect=AssertionError('must not forward')):
++                with self.assertRaisesRegex(ValueError,'BLOCKED'):
++                    entry.preflight(root,'cuda',test,output,SOURCE/'M0_CONTRACT_BLOCKED.json')
++            self.assertFalse(output.exists())
++            self.assertFalse((root/'runs').exists())
++
++    def test_full_evaluation_48_positions_9600_denominator(self):
++        import method.pipeline as p
++        # Production aggregation with a deterministic synthetic classifier; actual
++        # AlexNet eval immutability is separately exercised above and across stages.
++        class LabelOracle(nn.Module):
++            def forward(self,x):
++                return F.one_hot(x[:,0,0,0].long(),10).float()
++        class FakeClean:
++            def __init__(self,*_):pass
++            def __getitem__(self,i):return torch.full((3,32,32),float(i%10)),i%10,i
++        registry=[dict(identity=f'id_{i}',codeword=[i]*16) for i in range(3)]
++        rows=[dict(file_id=f'{split}/{i}/{pos}/{n}',identity=f'id_{i}',position=pos+1,
++                   sample_index=n,kind='legal',split=split,target_label=i)
++              for split in ('dev_query','final_query') for i in range(3) for pos in range(16) for n in range(200)]
++        rows += [dict(file_id=f'unknown/{pos}/{n}',identity='unknown_0',position=pos+1,
++                      sample_index=n,kind='unregistered',split='unregistered_query',target_label=9)
++                 for pos in range(16) for n in range(200)]
++        with tempfile.TemporaryDirectory() as d:
++            run=Path(d);training=run/'stage_3/training';training.mkdir(parents=True)
++            (training/'final.pt').write_bytes(b'synthetic classifier fixture; no model checkpoint')
++            model=LabelOracle();seal(training,state_sha256=state_sha(model))
++            header=dict(cifar_directory='synthetic',registry=registry,source={},run_id='fixture')
++            cfg=dict(profile='full',evaluation_splits=['dev_query','final_query','unregistered_query'])
++            with patch.object(p,'load_checked_run',return_value=(run,header,cfg,{})), \
++                 patch.object(p,'load_model',return_value=(model,{})),patch.object(p,'CleanDataset',FakeClean), \
++                 patch.object(p,'inventories',return_value=rows), \
++                 patch.object(p,'load_input',side_effect=lambda r,_:torch.full((3,32,32),float(r['target_label']))):
++                p.evaluate(run,3,'cpu')
++            result=read(run/'stage_3/evaluation/result.json')
++            final=[r for r in result['identities'] if r['split']=='final_query']
++            self.assertEqual(sum(sum(x['count'] for x in r['positions']) for r in final),9600)
++            self.assertEqual(sum(len(r['positions']) for r in final),48)
++            self.assertEqual(sum(r['correct_identity'] for r in final),3)
++            self.assertEqual(result['ordinary_count'],10000)
++            self.assertEqual(result['ordinary_correct'],10000)
++            self.assertEqual(result['unregistered_trials'],1)
++            self.assertEqual(result['unregistered_false_acceptances'],0)
++            self.assertTrue(result['parameters_and_bn_unchanged'])
++            verify(run/'stage_3/evaluation')
++
++
++if __name__=='__main__':unittest.main()
+--- parent/tests/test_runtime.py
++++ alexnet/tests/test_runtime.py
+@@ -7,7 +7,7 @@
+ import torch
+ from torch import nn
+ from torch.nn import functional as F
+-from models import ResNet18
++from models import ContinualAlexNet, ARCHITECTURE, FEATURE_DIM
+ from method.common import state_sha, tensor_sha, seal, verify, sha, write
+ from method.core import (feature_logits, proxy_losses, apply_patch, quantize, normalize_pixels,
+                          freeze, trigger_step, mixed_update, make_optimizer, load_model)
+@@ -36,13 +36,13 @@
+         torch.set_num_threads(2)
+         torch.manual_seed(1234)
+ 
+-    def test_resnet_actual_feature_interface_and_reload(self):
+-        model = ResNet18().eval()
++    def test_alexnet_actual_feature_interface_and_reload(self):
++        model = ContinualAlexNet().eval()
+         x = torch.randn(2,3,32,32)
+         with torch.no_grad():
+             f, z = feature_logits(model,x)
+             self.assertTrue(torch.equal(z,model(x)))
+-        self.assertEqual(f.shape,(2,512))
++        self.assertEqual(f.shape,(2,4096))
+         with tempfile.TemporaryDirectory() as d:
+             path = Path(d)/'synthetic.pt'
+             torch.save({'state_dict':model.state_dict(),'stage':1},path)
+@@ -61,10 +61,10 @@
+             self.assertEqual(decision['accepted_identity'],'fixture')
+ 
+     def test_formulas_and_each_loss_gradient_on_actual_features(self):
+-        model = Tiny().eval()
++        model = ContinualAlexNet().eval()
+         x = torch.randn(4,3,32,32)
+         f,z = feature_logits(model,x)
+-        bank = F.normalize(torch.randn(26,8),dim=1)
++        bank = F.normalize(torch.randn(26,4096),dim=1)
+         ids = torch.tensor([10,11,12,13])
+         y = torch.tensor([1,2,3,4])
+         a,b = proxy_losses(f,bank,ids)
+@@ -72,7 +72,7 @@
+         self.assertTrue(torch.allclose(a,(-torch.log_softmax(u@bank.T/.1,1)[torch.arange(4),ids]).mean()))
+         self.assertTrue(torch.allclose(b,((u-bank[ids])**2).sum(1).mean()))
+         for loss in (a,b,F.cross_entropy(z,y),watermark_margin_loss(z,y,1.)):
+-            grad = torch.autograd.grad(loss,model.conv.weight,retain_graph=True)[0]
++            grad = torch.autograd.grad(loss,model.features[0].conv.weight,retain_graph=True)[0]
+             self.assertTrue(torch.isfinite(grad).all() and grad.norm()>0)
+         self.assertIsNone(bank.grad)
+ 
+@@ -113,12 +113,12 @@
+         self.assertEqual(model.bn.num_batches_tracked.item(),2)
+ 
+     def test_trigger_gradient_and_frozen_old_assets(self):
+-        g0=freeze(Tiny())
++        g0=freeze(ContinualAlexNet())
+         old_hash=state_sha(g0)
+-        fixed=F.normalize(torch.randn(26,8),dim=1)
++        fixed=F.normalize(torch.randn(26,4096),dim=1)
+         fixed_hash=tensor_sha(fixed)
+         patches=nn.Parameter(initial_patches('01'*32))
+-        new=nn.Parameter(F.normalize(torch.randn(16,8),dim=1))
++        new=nn.Parameter(F.normalize(torch.randn(16,4096),dim=1))
+         patch_before=tensor_sha(patches); new_before=tensor_sha(new)
+         opt=torch.optim.Adam([patches,new],lr=.01)
+         bg,pos,refs=trigger_batch('01'*32,'synthetic','id_1',0,1,4,'cpu')
+@@ -221,7 +221,7 @@
+     def test_three_stage_real_pipeline_with_synthetic_tensor_io(self):
+         """Exercise production prepare/train/evaluate control flow, not mocks of updates.
+ 
+-        Only external data IO/model architecture are synthetic; no PNG files created.
++        Only external data IO is synthetic; the actual AlexNet executes. No PNG files created.
+         Production trigger optimization, losses, SGD, lineage, sealing and eval execute.
+         """
+         import method.pipeline as pipeline
+@@ -238,14 +238,11 @@
+             keys={'id_%d'%i:('%02d'%(i+1))*32 for i in range(3)}
+             registry=[dict(identity=i,codeword=codeword(k),stage=n+1,key_fingerprint=digest(bytes.fromhex(k)),
+                            commitment='synthetic',previous_commitment='synthetic',protocol_parent_hash='synthetic') for n,(i,k) in enumerate(keys.items())]
+-            m0=run/'synthetic_m0.pt';torch.save({'state_dict':Tiny().state_dict()},m0)
++            m0=run/'synthetic_m0.pt';torch.save({'state_dict':ContinualAlexNet().state_dict()},m0)
+             header=dict(config=cfg,config_sha256=digest(canonical(cfg)),run_id='synthetic',registry=registry,
+-                        source={'synthetic':True},m0=str(m0),cifar_directory='not-read')
++                        source={'synthetic':True},m0=str(m0),m0_sha256=sha(m0),cifar_directory='not-read')
+             reference=run/'references';reference.mkdir()
+-            torch.save(F.normalize(torch.randn(10,8),dim=1),reference/'clean_proxies.pt');seal(reference,reference_forward_presentations=10)
+-            def synthetic_load(path,device='cpu'):
+-                raw=torch.load(path,weights_only=True);model=Tiny().to(device)
+-                model.load_state_dict(raw['state_dict']);return model,raw
++            torch.save(F.normalize(torch.randn(10,4096),dim=1),reference/'clean_proxies.pt');seal(reference,reference_forward_presentations=10)
+             all_rows=[]
+             tensor_by_id={}
+             for n in range(3):
+@@ -266,7 +263,6 @@
+                 return (m0,sha(m0)) if s==1 else original_parent(r,h,s)
+             with patch.object(pipeline,'load_checked_run',return_value=(run,header,cfg,{'legal':keys})), \
+                  patch.object(pipeline,'references',return_value=None), \
+-                 patch.object(pipeline,'load_model',side_effect=synthetic_load), \
+                  patch.object(pipeline,'parent',side_effect=fixture_parent), \
+                  patch.object(pipeline,'CleanDataset',FakeClean), \
+                  patch.object(pipeline,'inventories',side_effect=lambda r,s:[x for x in all_rows if int(x['identity'][3:])<s]), \
+@@ -323,7 +319,11 @@
+ 
+     def test_locked_configs_and_budgets(self):
+         from method.common import SOURCE
+-        for k in (3,5):
++        import json
++        historical=json.loads((SOURCE/'audit/BASELINE_PROVENANCE.json').read_text())['historical_K3_config']
++        adapted=config(SOURCE/'configs/k3.json')
++        self.assertEqual({k:v for k,v in adapted.items() if k not in ('architecture','experiment')},historical)
++        for k in (3,):
+             c=config(SOURCE/'configs'/('k%d.json'%k))
+             self.assertEqual(c['parameters'],FIXED)
+             self.assertEqual(c['parameters']['clean_per_epoch']*c['parameters']['epochs']*k,6000000*k)
+@@ -334,6 +334,8 @@
+             c=config(SOURCE/'configs/k3.json');c['parameters']['margin_weight']=.6
+             write(path,c)
+             with self.assertRaisesRegex(ValueError,'Locked config changed'):config(path)
++            c['K']=5;path=Path(d)/'bad_k5.json';write(path,c)
++            with self.assertRaisesRegex(ValueError,'Only AlexNet K=3'):config(path)
+ 
+     def test_init_reference_artifacts_and_full_run_gate(self):
+         import method.pipeline as pipeline
+@@ -344,15 +346,16 @@
+             source={'synthetic':True}; env={'synthetic':'cpu'}
+             rt=project/'tests.json';write(rt,dict(passed=True,skipped=0,source=source))
+             pre=project/'preflight.json'
++            m0_record=dict(contract_path=str(m0),contract_sha256=sha(m0),checkpoint_sha256=sha(m0))
+             write(pre,dict(passed=True,source=source,runtime_tests_sha256=sha(rt),project=str(project.resolve()),
+-                           inputs={str(m0):sha(m0)},environment=env,m0=str(m0),cifar_directory='not-read'))
++                           inputs={str(m0):sha(m0)},environment=env,m0=str(m0),m0_contract=m0_record,cifar_directory='not-read'))
+             class FakeClean:
+                 targets=[i%10 for i in range(100)]
+                 def __init__(self,*args):pass
+                 def __getitem__(self,i):return torch.ones(3,32,32)*i/100,self.targets[i],i
+             with patch.object(pipeline,'source_record',return_value=source), \
+                  patch.object(pipeline,'environment',return_value=env), \
+-                 patch.object(pipeline,'M0_SHA',sha(m0)), \
++                 patch.object(pipeline,'validate_m0',return_value=m0_record), \
+                  patch.object(pipeline,'load_model',return_value=(model,{})), \
+                  patch.object(pipeline,'CleanDataset',FakeClean):
+                 run=project/'runs/technical'

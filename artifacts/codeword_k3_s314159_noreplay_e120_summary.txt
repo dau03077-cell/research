@@ -9,7 +9,7 @@ Watermark budget: 1000
 Train mode: mixed_fixed_budget + freeze_bn_stats + no_replay
 Seed: 314159
 
-Clean Accuracy:
+Clean Accuracy:  模型正常分类能力没有下降：
 M0: 92.62%
 Stage 1: 92.70% (+0.08 pp)
 Stage 2: 92.88% (+0.26 pp)
@@ -31,3 +31,7 @@ Pilot diagnostic only; not final FPR
 Conclusion: No-replay baseline shows sequential codeword forgetting.
 Status: diagnostic baseline
 Code provenance: Retrospective unavailable
+
+Sequential no-replay 可以学会当前阶段身份，
+但会逐阶段遗忘历史身份，无法维持完整的累积授权链。
+  

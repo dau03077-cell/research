@@ -1,0 +1,29 @@
+Command: python -B -m unittest tests.test_fixed_codeword_diagnostic -v
+Local real-checkpoint deserialization, dataset audit and GPU inference: NOT EXECUTED.
+No images generated; no training or parameter updates.
+
+test_ambiguous_and_missing_paths_fail_without_guessing (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_ambiguous_and_missing_paths_fail_without_guessing) ... ok
+test_both_split_and_query_only_declines_are_distinguished (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_both_split_and_query_only_declines_are_distinguished) ... ok
+test_changed_input_bytes_rejected (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_changed_input_bytes_rejected) ... ok
+test_checkpoint_hash_mismatch_rejected_before_deserialization (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_checkpoint_hash_mismatch_rejected_before_deserialization) ... ok
+test_equal_id2_symbol_is_excluded_not_zero_gap (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_equal_id2_symbol_is_excluded_not_zero_gap) ... ok
+test_expected_marker_rules_for_all_48_codeword_positions (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_expected_marker_rules_for_all_48_codeword_positions) ... ok
+test_inactive_id2_not_classified_as_retention_failure (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_inactive_id2_not_classified_as_retention_failure) ... ok
+test_layout_checks_actual_loaded_labels_and_position_order (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_layout_checks_actual_loaded_labels_and_position_order) ... ok
+test_logit_formulas_and_tie_rule (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_logit_formulas_and_tie_rule) ... ok
+test_logits_nonfinite_wrong_shape_and_duplicate_pairs_rejected (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_logits_nonfinite_wrong_shape_and_duplicate_pairs_rejected) ... ok
+test_manifest_path_traversal_rejected (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_manifest_path_traversal_rejected) ... ok
+test_marker_semantics_can_fail_even_when_bytes_are_unchanged (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_marker_semantics_can_fail_even_when_bytes_are_unchanged) ... ok
+test_no_initial_correct_has_null_conditional_fraction (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_no_initial_correct_has_null_conditional_fraction) ... ok
+test_no_quality_gate_on_all_wrong_predictions (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_no_quality_gate_on_all_wrong_predictions) ... ok
+test_output_refuses_existing_empty_or_protected_directory (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_output_refuses_existing_empty_or_protected_directory) ... ok
+test_paired_transitions_and_denominators (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_paired_transitions_and_denominators) ... ok
+test_position_marker_failure_is_separate_from_symbol (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_position_marker_failure_is_separate_from_symbol) ... ok
+test_report_discloses_eval_preprocessing_and_uncalibrated_scores (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_report_discloses_eval_preprocessing_and_uncalibrated_scores) ... ok
+test_eval_inference_preserves_bn_parameters_and_buffers (tests.test_fixed_codeword_diagnostic.TorchInvarianceTests.test_eval_inference_preserves_bn_parameters_and_buffers) ... skipped 'local torch/numpy unavailable; no real inference executed'
+test_training_mode_is_rejected_before_forward (tests.test_fixed_codeword_diagnostic.TorchInvarianceTests.test_training_mode_is_rejected_before_forward) ... skipped 'local torch/numpy unavailable; no real inference executed'
+
+----------------------------------------------------------------------
+Ran 20 tests in 15.665s
+
+OK (skipped=2)

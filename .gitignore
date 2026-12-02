@@ -34,3 +34,12 @@ results/
 
 # Experiment artifacts (results / logs from AutoDL runs, not source)
 artifacts/
+
+# Lineage experiment trigger sets (generated data, not source)
+data/lineage_train/
+data/lineage_query/
+data/lineage_decoy/
+data/trigger_identity_train/
+data/trigger_identity_query/
+data/trigger_identity_train_k20/
+data/trigger_identity_query_k20/

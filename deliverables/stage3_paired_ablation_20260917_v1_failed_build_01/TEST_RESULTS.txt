@@ -1,0 +1,53 @@
+Command: python -B -m unittest tests.test_paired_stage3_ablation tests.test_fixed_codeword_diagnostic -v
+No training, image generation, real checkpoint deserialization, real dataset audit or GPU inference executed locally.
+
+Verified complete branch; training skipped: A
+test_augmented_input_or_index_mismatch_is_rejected_before_update (tests.test_paired_stage3_ablation.Controls.test_augmented_input_or_index_mismatch_is_rejected_before_update) ... ok
+test_completed_branch_tamper_or_overwrite_is_rejected (tests.test_paired_stage3_ablation.Controls.test_completed_branch_tamper_or_overwrite_is_rejected) ... ok
+test_configs_differ_only_in_declared_ablation_fields (tests.test_paired_stage3_ablation.Controls.test_configs_differ_only_in_declared_ablation_fields) ... ok
+test_existing_A_is_not_retrained_when_B_is_incomplete (tests.test_paired_stage3_ablation.Controls.test_existing_A_is_not_retrained_when_B_is_incomplete) ... ok
+test_existing_lineage_checks_remain_active_for_both_branches (tests.test_paired_stage3_ablation.Controls.test_existing_lineage_checks_remain_active_for_both_branches) ... ok
+test_historical_schedule_full_budget_and_coverage_without_training (tests.test_paired_stage3_ablation.Controls.test_historical_schedule_full_budget_and_coverage_without_training) ... ok
+test_instrumentation_refuses_unexpected_original_source (tests.test_paired_stage3_ablation.Controls.test_instrumentation_refuses_unexpected_original_source) ... ok
+test_no_false_claim_all_pool_images_were_presented (tests.test_paired_stage3_ablation.Controls.test_no_false_claim_all_pool_images_were_presented) ... ok
+test_nonfinite_losses_rejected_but_low_accuracy_is_not_a_gate (tests.test_paired_stage3_ablation.Controls.test_nonfinite_losses_rejected_but_low_accuracy_is_not_a_gate) ... ERROR
+test_observation_hooks_restore_original_epoch_ast_exactly (tests.test_paired_stage3_ablation.Controls.test_observation_hooks_restore_original_epoch_ast_exactly) ... ok
+test_observer_checks_watermark_batch_and_reference_length (tests.test_paired_stage3_ablation.Controls.test_observer_checks_watermark_batch_and_reference_length) ... ok
+test_observer_only_commits_after_actual_update_hook (tests.test_paired_stage3_ablation.Controls.test_observer_only_commits_after_actual_update_hook) ... ok
+test_parent_paths_reject_ambiguity_without_time_selection (tests.test_paired_stage3_ablation.Controls.test_parent_paths_reject_ambiguity_without_time_selection) ... ok
+test_unified_decision_is_not_distance_only (tests.test_paired_stage3_ablation.Controls.test_unified_decision_is_not_distance_only) ... ok
+test_actual_loader_inputs_independent_of_main_model_rng_consumption (tests.test_paired_stage3_ablation.WorkerRNG.test_actual_loader_inputs_independent_of_main_model_rng_consumption) ... skipped 'torch/numpy unavailable; worker RNG runtime test not executed locally'
+test_ambiguous_and_missing_paths_fail_without_guessing (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_ambiguous_and_missing_paths_fail_without_guessing) ... ok
+test_both_split_and_query_only_declines_are_distinguished (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_both_split_and_query_only_declines_are_distinguished) ... ok
+test_changed_input_bytes_rejected (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_changed_input_bytes_rejected) ... ok
+test_checkpoint_hash_mismatch_rejected_before_deserialization (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_checkpoint_hash_mismatch_rejected_before_deserialization) ... ok
+test_equal_id2_symbol_is_excluded_not_zero_gap (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_equal_id2_symbol_is_excluded_not_zero_gap) ... ok
+test_expected_marker_rules_for_all_48_codeword_positions (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_expected_marker_rules_for_all_48_codeword_positions) ... ok
+test_inactive_id2_not_classified_as_retention_failure (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_inactive_id2_not_classified_as_retention_failure) ... ok
+test_layout_checks_actual_loaded_labels_and_position_order (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_layout_checks_actual_loaded_labels_and_position_order) ... ok
+test_logit_formulas_and_tie_rule (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_logit_formulas_and_tie_rule) ... ok
+test_logits_nonfinite_wrong_shape_and_duplicate_pairs_rejected (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_logits_nonfinite_wrong_shape_and_duplicate_pairs_rejected) ... ok
+test_manifest_path_traversal_rejected (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_manifest_path_traversal_rejected) ... ok
+test_marker_semantics_can_fail_even_when_bytes_are_unchanged (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_marker_semantics_can_fail_even_when_bytes_are_unchanged) ... ok
+test_no_initial_correct_has_null_conditional_fraction (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_no_initial_correct_has_null_conditional_fraction) ... ok
+test_no_quality_gate_on_all_wrong_predictions (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_no_quality_gate_on_all_wrong_predictions) ... ok
+test_output_refuses_existing_empty_or_protected_directory (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_output_refuses_existing_empty_or_protected_directory) ... ok
+test_paired_transitions_and_denominators (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_paired_transitions_and_denominators) ... ok
+test_position_marker_failure_is_separate_from_symbol (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_position_marker_failure_is_separate_from_symbol) ... ok
+test_report_discloses_eval_preprocessing_and_uncalibrated_scores (tests.test_fixed_codeword_diagnostic.DiagnosticTests.test_report_discloses_eval_preprocessing_and_uncalibrated_scores) ... ok
+test_eval_inference_preserves_bn_parameters_and_buffers (tests.test_fixed_codeword_diagnostic.TorchInvarianceTests.test_eval_inference_preserves_bn_parameters_and_buffers) ... skipped 'local torch/numpy unavailable; no real inference executed'
+test_training_mode_is_rejected_before_forward (tests.test_fixed_codeword_diagnostic.TorchInvarianceTests.test_training_mode_is_rejected_before_forward) ... skipped 'local torch/numpy unavailable; no real inference executed'
+
+======================================================================
+ERROR: test_nonfinite_losses_rejected_but_low_accuracy_is_not_a_gate (tests.test_paired_stage3_ablation.Controls.test_nonfinite_losses_rejected_but_low_accuracy_is_not_a_gate)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "D:\research\GitHubBaselines\WatermarkNN\deliverables\stage3_paired_ablation_20260917_v1\tests\test_paired_stage3_ablation.py", line 182, in test_nonfinite_losses_rejected_but_low_accuracy_is_not_a_gate
+    identity_sample_counts=quota["identity_quotas"],identity_quotas=quota["identity_quotas"],
+                           ~~~~~^^^^^^^^^^^^^^^^^^^
+KeyError: 'identity_quotas'
+
+----------------------------------------------------------------------
+Ran 35 tests in 5.905s
+
+FAILED (errors=1, skipped=3)

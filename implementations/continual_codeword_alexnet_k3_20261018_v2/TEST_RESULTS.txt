@@ -1,0 +1,28 @@
+test_actual_alexnet_mixed_update_manual_equivalence_and_bn (tests.test_alexnet.AlexNetTests.test_actual_alexnet_mixed_update_manual_equivalence_and_bn) ... ok
+test_exact_ext3200_architecture_and_source (tests.test_alexnet.AlexNetTests.test_exact_ext3200_architecture_and_source) ... ok
+test_full_evaluation_48_positions_9600_denominator (tests.test_alexnet.AlexNetTests.test_full_evaluation_48_positions_9600_denominator) ... ok
+test_m0_contract_accepts_reviewed_synthetic_fixture_and_rejects_changes (tests.test_alexnet.AlexNetTests.test_m0_contract_accepts_reviewed_synthetic_fixture_and_rejects_changes) ... ok
+test_missing_clean_m0_blocks_preflight_without_forward_or_output (tests.test_alexnet.AlexNetTests.test_missing_clean_m0_blocks_preflight_without_forward_or_output) ... ok
+test_strict_loading_rejects_incompatible_and_alias_conflicts (tests.test_alexnet.AlexNetTests.test_strict_loading_rejects_incompatible_and_alias_conflicts) ... ok
+test_alexnet_actual_feature_interface_and_reload (tests.test_runtime.RuntimeTests.test_alexnet_actual_feature_interface_and_reload) ... ok
+test_cross_stage_frozen_assets_and_illegal_parent (tests.test_runtime.RuntimeTests.test_cross_stage_frozen_assets_and_illegal_parent) ... ok
+test_domain_patch_quantization_and_no_query_optimizer_access (tests.test_runtime.RuntimeTests.test_domain_patch_quantization_and_no_query_optimizer_access) ... ok
+test_failure_directory_retained_and_tamper_rejected (tests.test_runtime.RuntimeTests.test_failure_directory_retained_and_tamper_rejected) ... ok
+test_formulas_and_each_loss_gradient_on_actual_features (tests.test_runtime.RuntimeTests.test_formulas_and_each_loss_gradient_on_actual_features) ... ok
+test_full_mixed_update_matches_manual_and_bn_budget (tests.test_runtime.RuntimeTests.test_full_mixed_update_matches_manual_and_bn_budget) ... ok
+test_init_reference_artifacts_and_full_run_gate (tests.test_runtime.RuntimeTests.test_init_reference_artifacts_and_full_run_gate) ... ok
+test_loaded_label_semantics_independent_of_hashes (tests.test_runtime.RuntimeTests.test_loaded_label_semantics_independent_of_hashes) ... ok
+test_locked_configs_and_budgets (tests.test_runtime.RuntimeTests.test_locked_configs_and_budgets) ... ok
+test_three_stage_real_pipeline_with_synthetic_tensor_io (tests.test_runtime.RuntimeTests.test_three_stage_real_pipeline_with_synthetic_tensor_io)
+Exercise production prepare/train/evaluate control flow, not mocks of updates. ... stage=1 epoch=1/1 clean=20 wm=20
+stage=2 epoch=1/1 clean=20 wm=20
+stage=3 epoch=1/1 clean=20 wm=20
+ok
+test_top1_only_truth_blind_ties_and_scope (tests.test_runtime.RuntimeTests.test_top1_only_truth_blind_ties_and_scope) ... ok
+test_trigger_gradient_and_frozen_old_assets (tests.test_runtime.RuntimeTests.test_trigger_gradient_and_frozen_old_assets) ... ok
+test_uniform_budget_and_proxy_numbering (tests.test_runtime.RuntimeTests.test_uniform_budget_and_proxy_numbering) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 12.064s
+
+OK

@@ -1,0 +1,14 @@
+test_actual_clean_update_matches_manual_ce_and_sgd (tests.test_clean.CleanTests.test_actual_clean_update_matches_manual_ce_and_sgd) ... ok
+test_background_real_subprocess_exit_log_and_no_restart (tests.test_clean.CleanTests.test_background_real_subprocess_exit_log_and_no_restart) ... ok
+test_exact_architecture_initialization_and_preprocessing (tests.test_clean.CleanTests.test_exact_architecture_initialization_and_preprocessing) ... ok
+test_nonfinite_loss_stops_before_optimizer_update (tests.test_clean.CleanTests.test_nonfinite_loss_stops_before_optimizer_update) ... ok
+test_production_engine_budget_reload_eval_pending_contract_and_refusal (tests.test_clean.CleanTests.test_production_engine_budget_reload_eval_pending_contract_and_refusal) ... epoch=1/2 loss=15.141710 correct=0/4 presentations=4 steps=2
+epoch=2/2 loss=29.410578 correct=0/4 presentations=8 steps=4
+ok
+test_readonly_preflight_and_directory_errors (tests.test_clean.CleanTests.test_readonly_preflight_and_directory_errors) ... ok
+test_strict_reload_rejects_wrong_state_and_alias (tests.test_clean.CleanTests.test_strict_reload_rejects_wrong_state_and_alias) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 2.392s
+
+OK

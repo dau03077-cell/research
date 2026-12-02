@@ -1,0 +1,672 @@
+--- v2/paired_ablation_core.py
++++ repair/paired_ablation_core.py
+@@ -146,7 +146,21 @@
+     for old, new in reversed(replacements):
+         restored = restored.replace(new, old)
+     require(ast.dump(ast.parse(restored)) == ast.dump(ast.parse(original)), "numerical epoch body changed")
+-    imports = "from train_codeword import (nn, torch, time, margin_metadata, N_MIX_STEPS, make_uniform_replay_schedule, validate_uniform_schedule_samples, _mixed_step_positions, watermark_forward)\n\n"
++    imports = "from train_codeword import (nn, torch, time, margin_metadata, N_MIX_STEPS, make_uniform_replay_schedule, validate_uniform_schedule_samples, _mixed_step_positions, watermark_forward, watermark_margin_loss)\n\n"
++    # Check nested comprehensions as well as the function's own bytecode globals.
++    import builtins
++    import symtable
++    symbols = symtable.symtable(instrumented, "paired_epoch.py", "exec")
++    imported = {a.name for n in ast.parse(imports).body for a in n.names}
++    def check(table):
++        for symbol in table.get_symbols():
++            if symbol.is_referenced() and symbol.is_global():
++                require(symbol.get_name() in imported or hasattr(builtins, symbol.get_name()),
++                        "unresolved extracted epoch global: " + symbol.get_name())
++        for child in table.get_children():
++            check(child)
++    for child in symbols.get_children():
++        check(child)
+     return imports + instrumented + "\n"
+ 
+ 
+--- v2/paired_epoch.py
++++ repair/paired_epoch.py
+@@ -1,4 +1,4 @@
+-from train_codeword import (nn, torch, time, margin_metadata, N_MIX_STEPS, make_uniform_replay_schedule, validate_uniform_schedule_samples, _mixed_step_positions, watermark_forward)
++from train_codeword import (nn, torch, time, margin_metadata, N_MIX_STEPS, make_uniform_replay_schedule, validate_uniform_schedule_samples, _mixed_step_positions, watermark_forward, watermark_margin_loss)
+ 
+ def train_mixed_fixed_budget_epoch_uniform(
+     net: nn.Module,
+--- v2/paired_stage3_ablation.py
++++ repair/paired_stage3_ablation.py
+@@ -14,6 +14,7 @@
+ 
+ import diagnose_fixed_codeword_models as d
+ from paired_ablation_core import *
++from paired_recovery import recovery_preflight, initial_compatible, RECOVERY_VERSION
+ 
+ 
+ def source_record():
+@@ -21,7 +22,7 @@
+     record = read_json(root / "ABLATION_BUNDLE.json")
+     for name, expected in record["file_sha256"].items():
+         require(file_sha(d.contained(root, name)) == expected, "ablation source changed: " + name)
+-    return {"version": VERSION, "manifest_sha256": file_sha(root / "ABLATION_BUNDLE.json"), "files": record["file_sha256"]}
++    return {"version": RECOVERY_VERSION, "manifest_sha256": file_sha(root / "ABLATION_BUNDLE.json"), "files": record["file_sha256"]}
+ 
+ 
+ def runtime():
+@@ -151,7 +152,7 @@
+             "Nothing is automatically deleted, overwritten or retried." % pair)
+     verify_completion(pair, "preflight_complete.json")
+     record = read_json(pair / "preflight.json")
+-    require(record["source"] == source_record(), "preflight/runtime source mismatch")
++    recovery_preflight(pair, record, source_record())
+     require(record["common_config"] == COMMON, "preflight configuration mismatch")
+     actual = parent_paths(Path(record["experiment_root"]))
+     require(str(actual[0]) == record["checkpoint"] and str(actual[1]) == record["ledger"], "parent selection changed since preflight")
+@@ -198,8 +199,10 @@
+ 
+ 
+ def train(args):
++    require(args.branch == "B", "Recovery may train only a NEW B; never retrain A")
+     pair = Path(args.pair_root).resolve()
+     p = load_preflight(pair)
++    run_source = source_record()
+     out = pair / args.branch
+     out.mkdir(exist_ok=False)
+     try:
+@@ -227,13 +230,13 @@
+         initial = dict(parent_sha256=PARENT_SHA, model_state_sha256=d.state_sha(model),
+                        optimizer_state=optimizer.state_dict(), optimizer_state_sha256=object_sha(optimizer.state_dict()),
+                        cpu_rng_sha256=tensor_sha(torch.get_rng_state()), cuda_rng_sha256=[tensor_sha(v) for v in torch.cuda.get_rng_state_all()],
+-                       common_config_sha256=object_sha(COMMON), source=p["source"], runtime=environment)
++                       common_config_sha256=object_sha(COMMON), source=run_source, runtime=environment)
+         require(initial["model_state_sha256"] == p["parent_state_sha256"], "initial model state mismatch")
+         peer = pair / ("B" if args.branch == "A" else "A")
+         reference_path = None
+         if peer.exists():
+             verify_completion(peer, "training_complete.json")
+-            require(read_json(peer / "initial_state.json") == initial, "pair initial state/config/environment differs")
++            initial_compatible(read_json(peer / "initial_state.json"), initial)
+             reference_path = peer / "training_trace.jsonl"
+         write_json(out / "initial_state.json", initial)
+         write_json(out / "config.json", {"config": config, "sha256": object_sha(config), "transition": transition, "scope": SCOPE})
+@@ -263,7 +266,7 @@
+             actual_budget = observer.finish()
+         write_json(out / "presentation_counts.json", observer.coverage)
+         ledger = {"config": config, "config_sha256": object_sha(config), "actual_budget": actual_budget,
+-                  "epoch_records": epochs, "source": p["source"], "parent_sha256": PARENT_SHA,
++                  "epoch_records": epochs, "source": run_source, "parent_sha256": PARENT_SHA,
+                   "transition": transition, "training_trace_sha256": file_sha(out / "training_trace.jsonl"),
+                   "reference_trace_checked_before_updates": reference_path is not None,
+                   "pair_status": "matched_existing_peer" if reference_path else "awaiting_independent_peer",
+@@ -277,7 +280,7 @@
+         ledger["checkpoint_sha256"] = file_sha(checkpoint)
+         write_json(out / "ledger.json", ledger)
+         d.verify_unchanged(read_json(pair / "input_hashes.json"))
+-        require(source_record() == p["source"], "source changed during training")
++        require(source_record() == run_source, "source changed during training")
+         complete_directory(out, "training_complete.json", {"actual_budget": actual_budget})
+     except Exception as exc:
+         write_json(out / "training_failure.json", {"passed": False, "error": repr(exc), "do_not_auto_retry": True})
+@@ -285,8 +288,10 @@
+ 
+ 
+ def evaluate(args):
++    require(args.branch == "B", "Recovery evaluates only new B; preserve A evaluation")
+     pair = Path(args.pair_root).resolve()
+     p = load_preflight(pair)
++    run_source = source_record()
+     branch = pair / args.branch
+     verify_completion(branch, "training_complete.json")
+     out = branch / "evaluation"
+@@ -377,10 +382,10 @@
+         require(inference_count == 19200 and total == 10000, "evaluation forward count mismatch")
+         require(d.state_sha(model) == before, "evaluation modified model parameters/BN buffers")
+         d.verify_unchanged(read_json(pair / "input_hashes.json"))
+-        require(source_record() == p["source"], "evaluation source changed")
++        require(source_record() == run_source, "evaluation source changed")
+         write_json(out / "input_trace.json", input_records)
+         result = dict(branch=args.branch, identities=identities, positions=positions, clean_accuracy=correct/total,
+-                      checkpoint_sha256=file_sha(checkpoint), source=p["source"], config_sha256=object_sha(branch_config(args.branch)),
++                      checkpoint_sha256=file_sha(checkpoint), source=run_source, config_sha256=object_sha(branch_config(args.branch)),
+                       evaluation_image_forwards=29200, codeword_image_forwards=19200, clean_image_forwards=10000,
+                       model_state_sha256=before, model_state_unchanged=True, scope=SCOPE, calibration=p["calibration"])
+         write_json(out / "result.json", result)
+@@ -396,6 +401,7 @@
+ def compare(args):
+     pair = Path(args.pair_root).resolve()
+     p = load_preflight(pair)
++    run_source = source_record()
+     for branch in ("A", "B"):
+         verify_completion(pair / branch, "training_complete.json")
+         verify_completion(pair / branch / "evaluation", "evaluation_complete.json")
+@@ -403,7 +409,7 @@
+     out.mkdir(exist_ok=False)
+     try:
+         a, b = [pair / branch for branch in ("A", "B")]
+-        require(read_json(a / "initial_state.json") == read_json(b / "initial_state.json"), "initial model/optimizer/config/source/runtime/RNG mismatch")
++        initial_compatible(read_json(a / "initial_state.json"), read_json(b / "initial_state.json"))
+         require(file_sha(a / "training_trace.jsonl") == file_sha(b / "training_trace.jsonl"), "actual training indices/augmentation/watermark/steps differ; NOT A VALID PAIR")
+         require(read_json(a / "presentation_counts.json") == read_json(b / "presentation_counts.json"), "presentation counts differ")
+         require(file_sha(a / "evaluation/input_trace.json") == file_sha(b / "evaluation/input_trace.json"), "evaluation inputs/preprocessing differ")
+@@ -444,7 +450,9 @@
+                              A_recovered=ra["recovered_symbol"],B_recovered=rb["recovered_symbol"],
+                              A_to_B_correct_to_wrong_fraction=transitions_row["correct_to_wrong"]/200,
+                              A_to_B_wrong_to_correct_fraction=transitions_row["wrong_to_correct"]/200))
+-        report = {"pairing_passed":True,"scope":SCOPE,"source":p["source"],"common_config_sha256":object_sha(COMMON),
++        report = {"pairing_passed":True,"cross_repair_version_pair":True,"sources_byte_identical":False,
++                  "A_original_source":read_json(a/"initial_state.json")["source"],"B_repair_source":run_source,
++                  "recovery_provenance":read_json(pair/"recovery.json"),"scope":SCOPE,"source":run_source,"common_config_sha256":object_sha(COMMON),
+                   "training_trace_sha256":file_sha(a/"training_trace.jsonl"),"initial_state_sha256":file_sha(a/"initial_state.json"),
+                   "evaluation_input_trace_sha256":file_sha(a/"evaluation/input_trace.json"),
+                   "actual_total_clean_presentations":12000000,"actual_total_wm_presentations":240000,
+@@ -453,7 +461,8 @@
+                   "positions":rows,"identities":{"A":results[0]["identities"],"B":results[1]["identities"]}}
+         write_json(out/"comparison.json",report)
+         d.write_csv(out/"all_positions.csv",rows)
+-        lines = ["# Conditional stage-3 paired ablation", "",
++        lines = ["# Conditional stage-3 paired ablation across a narrowly audited repair", "",
++                 "A retains the original v2 source/metadata. B uses the missing-import repair, restarts from fixed stage2 with a fresh optimizer. Sources are NOT byte-identical. See recovery.json and SOURCE_CHANGES.diff. All non-source initial state and actual training/evaluation input comparisons remain strict.",
+                  "Both branches started from the same pinned stage2 model WITH margin-training history. This is not a full-pipeline margin/no-margin comparison.",
+                  "Actual clean index order, augmented tensor hashes, watermark references/tensor hashes, initial model/optimizer states and update counts match. Evaluation input traces also match.",
+                  "Train uses deterministic evaluation preprocessing, not training-time accuracy. The train pool is not necessarily all presented: see presentation_count and presented/never-presented metrics. Query is the previously used development diagnostic set.",
+@@ -535,6 +544,7 @@
+     parser.add_argument("--pair-root",required=True)
+     parser.add_argument("--branch",choices=("A","B"))
+     args = parser.parse_args()
++    require(args.mode in ("train", "evaluate", "compare"), "Recovery supports only explicit B/compare; use paired_recovery.py for verification/preparation")
+     require(args.branch is not None if args.mode in ("train","evaluate") else args.branch is None, "--branch required only for train/evaluate")
+     {"preflight":preflight,"train":train,"evaluate":evaluate,"compare":compare,"all":run_all}[args.mode](args)
+ 
+--- /dev/null
++++ repair/paired_recovery.py
+@@ -0,0 +1,223 @@
++"""Narrow v2 missing-import recovery; never writes old sources or old results."""
++import argparse
++import ast
++import copy
++import io
++import json
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import unittest
++
++import diagnose_fixed_codeword_models as d
++import paired_ablation_core as c
++
++RECOVERY_VERSION="stage3_paired_recovery_20260918_v1"
++
++
++def contract():
++    return d.read_json(Path(__file__).parent/"RECOVERY_CONTRACT.json")
++
++
++def new_source():
++    import paired_stage3_ablation as runner
++    record=runner.source_record()
++    allowed=contract()
++    for name,change in allowed["allowed_changed_files"].items():
++        d.require(record["files"][name]==change["new_sha256"],"repair outside exact allowlist: "+name)
++    excluded={"TEST_RESULTS.txt","FILE_LIST.txt","docs/STAGE3_PAIRED_ABLATION_V2.md"}
++    for name,h in allowed["old_bundle"]["files"].items():
++        if name not in allowed["allowed_changed_files"] and name not in excluded:
++            d.require(record["files"].get(name)==h,"unapproved historical dependency change: "+name)
++    return record
++
++
++def old_source(root):
++    expected=contract()["old_bundle"]
++    d.require(d.file_sha(root/"ABLATION_BUNDLE.json")==expected["manifest_sha256"],"v2 source bundle is not the pinned release")
++    for name,h in expected["files"].items():
++        d.require(d.file_sha(d.contained(root,name))==h,"unapproved old-source change: "+name)
++    return expected
++
++
++def source_compatible(a,b):
++    d.require(a==contract()["old_bundle"],"A source is not exact pinned v2")
++    d.require(b==new_source(),"B source is not exact allowlisted repair bundle")
++
++
++def initial_compatible(a,b):
++    source_compatible(a["source"],b["source"])
++    left,right=dict(a),dict(b)
++    left.pop("source"); right.pop("source")
++    d.require(left==right,"initial model/optimizer/RNG/environment/config mismatch across repair")
++
++
++def marker(root,name,required):
++    record=c.verify_completion(root,name)
++    d.require(set(required)<=set(record["files"]),"completion marker missing required hashes: "+name)
++    return record
++
++
++def schedule_function():
++    # Existing pure schedule, no torch dependency and no training.
++    tree=ast.parse((Path(__file__).parent/"helpers/codeword_training.py").read_text(encoding="utf-8"))
++    node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="make_uniform_replay_schedule")
++    ns={"Mapping":dict,"Any":object}
++    exec(compile(ast.Module(body=[node],type_ignores=[]),"historical_schedule","exec"),ns)
++    return ns[node.name]
++
++
++def audit_a(pair,source):
++    old=old_source(source)
++    pre=marker(pair,"preflight_complete.json",["preflight.json","input_hashes.json","sample_inventory.jsonl","data_audit.json"])
++    p=d.read_json(pair/"preflight.json")
++    d.require(p["source"]==old and p["common_config"]==c.COMMON,"old preflight source/config mismatch")
++    d.require(p["parent_sha256"]==c.PARENT_SHA,"wrong fixed parent")
++    d.verify_unchanged(d.read_json(pair/"input_hashes.json"))
++    a=pair/"A"
++    train=marker(a,"training_complete.json",["final.t7","ledger.json","initial_state.json","training_trace.jsonl","presentation_counts.json","epochs.jsonl","config.json"])
++    evaluation=marker(a/"evaluation","evaluation_complete.json",["samples.jsonl","result.json","input_trace.json","clean_predictions.jsonl","positions.csv"])
++    covered=set(train["files"]) | {"training_complete.json","evaluation/evaluation_complete.json"} | {"evaluation/"+n for n in evaluation["files"]}
++    d.require({p.relative_to(a).as_posix() for p in a.rglob("*") if p.is_file()}==covered,
++              "A contains files outside completed hash inventories; stop for manual review")
++    ledger=d.read_json(a/"ledger.json"); initial=d.read_json(a/"initial_state.json")
++    config=d.read_json(a/"config.json")
++    d.require(ledger["config"]==config["config"]==c.branch_config("A"),"A config not disabled-margin v2")
++    d.require(ledger["config_sha256"]==config["sha256"]==c.object_sha(c.branch_config("A")),"A config fingerprint")
++    d.require(ledger["source"]==initial["source"]==old,"A original source mismatch")
++    d.require(initial["model_state_sha256"]==p["parent_state_sha256"] and initial["parent_sha256"]==c.PARENT_SHA,"A initial model mismatch")
++    d.require(initial["common_config_sha256"]==c.object_sha(c.COMMON) and initial["runtime"]==p["runtime"],"A initial config/runtime")
++    opt=initial["optimizer_state"]
++    d.require(opt["state"]=={} and c.object_sha(opt)==initial["optimizer_state_sha256"],"A initial optimizer not empty/unaltered")
++    d.require(len(opt["param_groups"])==1,"A optimizer groups")
++    for key,value in {"lr":.0001,"momentum":.9,"weight_decay":.0005,"dampening":0,"nesterov":False}.items():
++        d.require(opt["param_groups"][0][key]==value,"A optimizer configuration: "+key)
++    def hash_ok(value): return isinstance(value,str) and len(value)==64 and all(x in "0123456789abcdef" for x in value)
++    d.require(hash_ok(initial["cpu_rng_sha256"]) and initial["cuda_rng_sha256"] and all(map(hash_ok,initial["cuda_rng_sha256"])),"A missing RNG evidence")
++    d.require(ledger["parent_sha256"]==c.PARENT_SHA and ledger["checkpoint_sha256"]==d.file_sha(a/"final.t7"),"A parent/model hash")
++    expected_budget=dict(optimizer_steps=60000,clean_presentations=6000000,wm_presentations=120000)
++    d.require(ledger["actual_budget"]==train["actual_budget"]==expected_budget,"A actual budget")
++    epochs=[json.loads(x) for x in (a/"epochs.jsonl").read_text().splitlines()]
++    d.require(epochs==ledger["epoch_records"] and len(epochs)==120,"A epoch records")
++    schedule=schedule_function()
++    positions={i:[list(range(p*200,(p+1)*200)) for p in range(16)] for i in c.ACTIVE}
++    inventory=[json.loads(x) for x in (pair/"sample_inventory.jsonl").read_text().splitlines()]
++    d.require(len(inventory)==19200 and len({r["file_id"] for r in inventory})==19200,"sample inventory")
++    train_labels={i:[r["target_label"] for r in inventory if r["identity"]==i and r["split"]=="train"] for i in c.ACTIVE}
++    counts={i:[0]*3200 for i in c.ACTIVE}
++    with (a/"training_trace.jsonl").open() as f:
++        for epoch in range(120):
++            refs,quotas=schedule(positions,c.ACTIVE,1000,614159+epoch)
++            c.validate_epoch(epochs[epoch],epoch,c.branch_config("A"),quotas)
++            d.require(epochs[epoch]["epoch"]==epoch and epochs[epoch]["actual_lr"]==.0001 and epochs[epoch]["finite_losses"] is True,"epoch state")
++            indices=[]; wmrefs=[]
++            for batch in range(500):
++                line=f.readline(); d.require(bool(line),"A trace truncated")
++                r=json.loads(line)
++                d.require((r["epoch"],r["clean_batch"],r["optimizer_step"])==(epoch,batch,epoch*500+batch+1),"A step sequence")
++                d.require(len(r["clean_indices"])==len(r["clean_targets"])==100 and hash_ok(r["clean_tensor_sha256"]),"clean trace evidence")
++                d.require(all(type(v) is int and 0<=v<10 for v in r["clean_targets"]),"invalid clean labels")
++                indices.extend(r["clean_indices"])
++                expected=[list(x) for x in refs[len(wmrefs):len(wmrefs)+100]] if (batch+1)%50==0 else []
++                d.require(r["watermark_refs"]==expected,"A actual watermark schedule")
++                d.require(r["watermark_targets"]==[train_labels[i][idx] for i,idx,pos in expected],"A actual watermark labels")
++                d.require(hash_ok(r["watermark_tensor_sha256"]) if expected else r["watermark_tensor_sha256"] is None,"watermark tensor evidence")
++                for i,idx,pos in expected: counts[i][idx]+=1
++                wmrefs.extend(expected)
++            d.require(sorted(indices)==list(range(50000)),"A full clean permutation")
++            d.require(epochs[epoch]["pairing"]==dict(epoch=epoch,optimizer_steps=500,clean_order_sha256=c.object_sha(indices),watermark_order_sha256=c.object_sha(wmrefs)),"A per-epoch trace digests")
++        d.require(not f.readline(),"A extra steps")
++    d.require(counts==d.read_json(a/"presentation_counts.json"),"A actual presentations")
++    d.require(d.file_sha(a/"training_trace.jsonl")==ledger["training_trace_sha256"],"A trace hash")
++    result=d.read_json(a/"evaluation/result.json")
++    d.require(result["source"]==old and result["branch"]=="A" and result["checkpoint_sha256"]==ledger["checkpoint_sha256"],"A evaluation provenance")
++    d.require(result["model_state_unchanged"] is True and result["evaluation_image_forwards"]==evaluation["evaluation_image_forwards"]==29200,"A evaluation status/budget")
++    d.require(result["config_sha256"]==ledger["config_sha256"] and result["calibration"]==p["calibration"],"A evaluation config/threshold")
++    inputs=d.read_json(a/"evaluation/input_trace.json")
++    planned=[]
++    for split in ("train","query"):
++        for identity in c.ACTIVE:
++            rows=[r for r in inventory if r["split"]==split and r["identity"]==identity]
++            d.require(len(rows)==3200,"A evaluation pool size")
++            for start in range(0,3200,100):
++                planned.append(dict(split=split,identity=identity,start=start,file_ids=[r["file_id"] for r in rows[start:start+100]],labels=[r["target_label"] for r in rows[start:start+100]]))
++    d.require(len(inputs)==292,"A evaluation input trace count")
++    for actual,expect in zip(inputs[:192],planned):
++        d.require({k:v for k,v in actual.items() if k!="tensor_sha256"}==expect and hash_ok(actual["tensor_sha256"]),"A evaluation sample/order/labels trace")
++    for batch,r in enumerate(inputs[192:]):
++        d.require(r["split"]=="clean_test" and r["start"]==batch*100 and len(r["labels"])==100 and hash_ok(r["tensor_sha256"]),"A clean evaluation trace")
++    files={str(path.resolve()):d.file_sha(path) for path in a.rglob("*") if path.is_file()}
++    files.update({str((pair/name).resolve()):d.file_sha(pair/name) for name in list(pre["files"])+["preflight_complete.json"]})
++    return dict(passed=True,old_pair=str(pair),old_source_root=str(source),old_source=old,
++                audited_files=files,actual_A_budget=expected_budget,evaluation_image_forwards=29200,
++                source_compatibility="pending exact repaired bundle and initial/input comparisons; old files never rewritten",
++                limits="No model forward/deserialization; validate recorded tensor hashes, not regenerate historical augmentation; B must match these before every update")
++
++
++def require_runtime_receipt(path):
++    r=d.read_json(path)
++    d.require(r.get("passed") is True and r.get("skipped")==0 and r.get("tests_run")==2,"CPU epoch runtime tests must execute and pass both weights (no skips)")
++    d.require(r["source"]==new_source(),"runtime test receipt is for different source")
++    return r
++
++
++def recovery_preflight(pair,record,current):
++    r=d.read_json(pair/"recovery.json")
++    d.require(r["repair_source"]==current,"recovery source mismatch")
++    source_compatible(record["source"],current)
++    d.verify_unchanged(r["A_audit"]["audited_files"])
++    old_source(Path(r["A_audit"]["old_source_root"]))
++    d.require(r["runtime_tests"]["passed"] and r["runtime_tests"]["skipped"]==0 and r["runtime_tests"]["source"]==current,"runtime tests gate")
++    # Copies have original bytes/metadata; no remapping of their source fields.
++    for relative,h in r["copied_sha256"].items(): d.require(d.file_sha(d.contained(pair,relative))==h,"recovery copy changed: "+relative)
++
++
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("mode",choices=("runtime-tests","verify-a","prepare","train-b","evaluate-b","compare"))
++    parser.add_argument("--old-pair",type=Path)
++    parser.add_argument("--old-source",type=Path)
++    parser.add_argument("--out",type=Path,required=True)
++    parser.add_argument("--runtime-receipt",type=Path)
++    args=parser.parse_args()
++    if args.mode=="runtime-tests":
++        d.require(not args.out.exists(),"test receipt exists; refuse overwrite")
++        suite=unittest.defaultTestLoader.loadTestsFromName("tests.test_paired_epoch_runtime")
++        stream=io.StringIO(); result=unittest.TextTestRunner(stream=stream,verbosity=2).run(suite)
++        report=dict(passed=result.wasSuccessful() and not result.skipped,tests_run=result.testsRun,skipped=len(result.skipped),source=new_source(),log=stream.getvalue())
++        d.write_json(args.out,report); print(stream.getvalue())
++        d.require(report["passed"],"Runtime epoch tests failed or skipped; recovery blocked")
++        return
++    if args.mode in ("verify-a","prepare"):
++        d.require(args.old_pair and args.old_source,"explicit --old-pair and --old-source required")
++        pair,source=args.old_pair.resolve(),args.old_source.resolve()
++        audit=audit_a(pair,source)
++        if args.mode=="verify-a":
++            d.require(not args.out.resolve().is_relative_to(pair) and not args.out.resolve().is_relative_to(source),"audit report must be outside historical sources/results")
++            d.write_json(args.out,audit); print("A read-only audit passed. No training."); return
++        d.require(args.runtime_receipt is not None,"--runtime-receipt required")
++        tests=require_runtime_receipt(args.runtime_receipt)
++        out=d.reserve_output(args.out,[pair,source,Path(__file__).parent])
++        copied={}
++        pre=d.read_json(pair/"preflight_complete.json")
++        sources=[pair/name for name in list(pre["files"])+["preflight_complete.json"]]
++        sources += [p for p in (pair/"A").rglob("*") if p.is_file()]
++        for src in sources:
++            rel=src.relative_to(pair); dst=out/rel
++            dst.parent.mkdir(parents=True,exist_ok=True)
++            shutil.copyfile(src,dst)
++            d.require(d.file_sha(src)==d.file_sha(dst),"copy integrity failure")
++            copied[rel.as_posix()]=d.file_sha(dst)
++        d.write_json(out/"recovery.json",dict(recovery_version=RECOVERY_VERSION,A_audit=audit,runtime_tests=tests,
++                                             repair_source=new_source(),copied_sha256=copied,
++                                             cross_repair_pair=True,B_start="fixed stage2; fresh optimizer; never failed B"))
++        print("Prepared new recovery directory. A copied byte-for-byte; old B retained. B NOT started.")
++        return
++    import paired_stage3_ablation as runner
++    mode={"train-b":"train","evaluate-b":"evaluate","compare":"compare"}[args.mode]
++    ns=argparse.Namespace(pair_root=str(args.out.resolve()),branch="B",mode=mode)
++    getattr(runner,mode)(ns)
++
++
++if __name__=="__main__": main()
+--- /dev/null
++++ repair/tests/test_paired_epoch_runtime.py
+@@ -0,0 +1,70 @@
++"""Small CPU tensor updates only; no image generation, files or real training data."""
++import contextlib
++import copy
++import importlib.util
++import io
++import unittest
++
++AVAILABLE = all(importlib.util.find_spec(n) is not None for n in ("torch", "numpy", "torchvision"))
++
++
++@unittest.skipUnless(AVAILABLE, "torch/numpy/torchvision unavailable; real epoch runtime test skipped")
++class EpochRuntime(unittest.TestCase):
++    def check_weight(self, weight):
++        import torch
++        import train_codeword as original
++        from paired_epoch import train_mixed_fixed_budget_epoch_uniform as repaired
++        from paired_ablation_core import StepObserver
++        torch.set_num_threads(1)
++        torch.manual_seed(314159)
++        seed_model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.BatchNorm1d(8), torch.nn.ReLU(), torch.nn.Linear(8, 10))
++        clean = [(torch.randn(2, 4), torch.tensor([i%10,(i+1)%10])) for i in range(10)]
++        active = ["id_0", "id_1", "id_2"]
++        words = {identity:[(p+k)%10 for p in range(16)] for k,identity in enumerate(active)}
++        wm = {identity:[(torch.randn(4),torch.tensor(words[identity][p]),p,identity) for p in range(16)] for identity in active}
++        positions = {i:[[p] for p in range(16)] for i in active}
++        class Observer(StepObserver):
++            # Production capture/after_update used; only full-run budget/order assertions
++            # replaced for this 10-step/30-watermark fixture.
++            def before_update(self):
++                assert self.pending is not None and len(self.pending["watermark_refs"]) == 3
++                self.before += 1
++            def after_update(self):
++                row=self.pending
++                # Production bookkeeping expects 200 samples/position. Fixture index p maps p.
++                refs=row["watermark_refs"]
++                row["watermark_refs"]=[[i,p*200,p] for i,idx,p in refs]
++                super().after_update()
++        records=[]
++        for fn, observed in ((original.train_mixed_fixed_budget_epoch_uniform,False),(repaired,True)):
++            model=copy.deepcopy(seed_model)
++            opt=torch.optim.SGD(model.parameters(),lr=.0001,momentum=.9,weight_decay=.0005)
++            capture=io.StringIO()
++            observer=Observer(capture)
++            observer.before=0
++            observer.start_epoch(0,type("Loader",(),{"current_indices":[0,1]})(),[])
++            kwargs={"observer":observer} if observed else {}
++            with contextlib.redirect_stdout(io.StringIO()):
++                stats=fn(model,clean,wm,positions,active,words,opt,torch.nn.CrossEntropyLoss(),"cpu",30,614159,
++                         margin_weight=weight,margin=1.,**kwargs)
++            self.assertEqual(stats["mixed_steps"],10)
++            self.assertEqual(stats["n_wm_samples"],30)
++            self.assertTrue(opt.state)
++            self.assertFalse(torch.equal(model[0].weight,seed_model[0].weight))
++            if observed:
++                self.assertEqual((observer.before,observer.steps,observer.wm_total),(10,10,30))
++                self.assertEqual(len(capture.getvalue().splitlines()),10)
++            records.append((stats,model.state_dict(),opt.state_dict()))
++        self.assertEqual(records[0][0],records[1][0])
++        for key in records[0][1]:
++            torch.testing.assert_close(records[0][1][key],records[1][1][key],rtol=0,atol=0)
++        self.assertEqual(records[0][2]["param_groups"],records[1][2]["param_groups"])
++        for index,state in records[0][2]["state"].items():
++            for key,value in state.items():
++                torch.testing.assert_close(value,records[1][2]["state"][index][key],rtol=0,atol=0)
++
++    def test_margin_disabled_matches_original_updates(self): self.check_weight(0.)
++    def test_margin_enabled_matches_original_updates(self): self.check_weight(.5)
++
++
++if __name__ == "__main__": unittest.main()
+--- /dev/null
++++ repair/tests/test_paired_recovery.py
+@@ -0,0 +1,71 @@
++import ast
++import copy
++import json
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import patch
++import paired_ablation_core as c
++import paired_recovery as r
++import diagnose_fixed_codeword_models as d
++
++ROOT=Path(__file__).resolve().parents[1]
++
++
++class RecoveryControls(unittest.TestCase):
++    def test_extract_global_dependencies_include_margin_and_reject_unknown(self):
++        source=(ROOT/'train_codeword.py').read_text(encoding='utf-8')
++        fixed=c.instrument_epoch(source)
++        self.assertIn('watermark_forward, watermark_margin_loss)',fixed)
++        bad=source.replace('        optimizer.step()','        unseen_runtime_dependency()\n        optimizer.step()')
++        with self.assertRaisesRegex(ValueError,'unresolved.*unseen_runtime_dependency'):c.instrument_epoch(bad)
++
++    def test_initial_compatibility_permits_only_source_field(self):
++        old={'version':'old'}; new={'version':'repair'}
++        a={'source':old,'model':'hash','optimizer':{},'rng':'seed','runtime':{'gpu':'x'}}
++        b={**copy.deepcopy(a),'source':new}
++        with patch.object(r,'contract',return_value={'old_bundle':old}),patch.object(r,'new_source',return_value=new):
++            r.initial_compatible(a,b)
++            for key in ('model','optimizer','rng','runtime'):
++                with self.subTest(key=key),self.assertRaisesRegex(ValueError,'initial model'):
++                    r.initial_compatible(a,{**b,key:'changed'})
++            with self.assertRaisesRegex(ValueError,'A source'):r.initial_compatible({**a,'source':new},b)
++            with self.assertRaisesRegex(ValueError,'B source'):r.initial_compatible(a,{**b,'source':{'version':'other'}})
++
++    def test_incomplete_A_stops_before_training(self):
++        with tempfile.TemporaryDirectory() as temp:
++            root=Path(temp)
++            with self.assertRaises(FileNotFoundError):r.marker(root,'training_complete.json',['final.t7'])
++
++    def test_marker_requires_all_mandatory_hashes_and_detects_tamper(self):
++        with tempfile.TemporaryDirectory() as temp:
++            root=Path(temp); (root/'final.t7').write_bytes(b'fixture')
++            c.complete_directory(root,'training_complete.json')
++            with self.assertRaisesRegex(ValueError,'missing required hashes'):r.marker(root,'training_complete.json',['ledger.json'])
++            r.marker(root,'training_complete.json',['final.t7'])
++            (root/'final.t7').write_bytes(b'changed')
++            with self.assertRaisesRegex(ValueError,'changed'):r.marker(root,'training_complete.json',['final.t7'])
++
++    def test_skipped_or_other_source_runtime_tests_do_not_unlock_recovery(self):
++        with tempfile.TemporaryDirectory() as temp:
++            path=Path(temp)/'receipt.json'
++            with patch.object(r,'new_source',return_value={'version':'new'}):
++                for receipt in ({'passed':False,'skipped':2,'tests_run':2},
++                                {'passed':True,'skipped':0,'tests_run':2,'source':{'version':'old'}}):
++                    path.write_text(json.dumps(receipt))
++                    with self.assertRaises(ValueError):r.require_runtime_receipt(path)
++                path.write_text(json.dumps({'passed':True,'skipped':0,'tests_run':2,'source':{'version':'new'}}))
++                r.require_runtime_receipt(path)
++
++    def test_repaired_epoch_body_and_A_disabled_path_unchanged(self):
++        contract_path=ROOT/'RECOVERY_CONTRACT.json'
++        if not contract_path.exists():self.skipTest('packaged repair contract only')
++        record=d.read_json(contract_path)
++        self.assertEqual(set(record['allowed_changed_files']),{'paired_epoch.py','paired_ablation_core.py','paired_stage3_ablation.py'})
++        node=ast.parse((ROOT/'paired_epoch.py').read_text()).body[-1]
++        calls=[n for n in ast.walk(node) if isinstance(n,ast.If) and isinstance(n.test,ast.Subscript) and ast.unparse(n.test)=="margin_config['margin_enabled']"]
++        self.assertEqual(len(calls),1)
++        self.assertIn('watermark_margin_loss',ast.unparse(calls[0]))
++
++
++if __name__=='__main__':unittest.main()
+--- /dev/null
++++ repair/docs/PAIRED_RECOVERY.md
+@@ -0,0 +1,120 @@
++# 阶段三 v2 缺失导入修复及保留 A 的恢复
++
++交付版本 `stage3_paired_recovery_20260918_v1`。本轮不运行真实训练、不生成图片、不改旧包、旧源码、历史模型或结果。下面的训练命令由用户在前置检查成功后自行启动。
++
++## 修复与兼容边界
++
++`paired_epoch.py` 仅新增从既有 `train_codeword` 导入 `watermark_margin_loss`，函数体逐字不变；公式、参数、优化器、BN、调度和增强规则不变。构建器同时修正提取器，并使用 Python 符号表检查函数及嵌套推导式的全局依赖。未知全局符号阻止构建。没有再次实现间隔损失。
++
++`tests/test_paired_epoch_runtime.py` 使用小型CPU网络及合成数值张量，两种权重各实际执行10次混合前向、backward、SGD更新及审计回调，逐项比较原函数与修复函数的损失统计、模型参数/BN缓冲及SGD状态。没有120轮实验，也没有生成/读取图片。缺torch/numpy/torchvision时明确跳过；服务器恢复门禁不接受跳过。
++
++A的v2关闭间隔项路径不会调用新增导入的函数：原 `margin_enabled=False` 分支条件及函数体不变，新增导入只是绑定已导入模块里的函数，不执行损失或消耗RNG。静态差异证据与实际CPU更新等价测试共同支持复用A，不能仅凭AST宣布运行正确。
++
++允许修改的既有文件恰为：`paired_epoch.py`（一个导入）、`paired_ablation_core.py`（只修复提取构建函数）、`paired_stage3_ablation.py`（显式源码兼容验收及恢复入口限制/报告）。`paired_recovery.py`为新增审计/复制/门禁工具。所有旧文件及新修复文件精确SHA256写入 `RECOVERY_CONTRACT.json`，完整源码差异在 `SOURCE_CHANGES.diff`。未列出的历史源码变动拒绝；修复文件也必须精确匹配交付哈希，不允许任意“同类修复”。
++
++A保留原始v2版本、源码指纹、预检、初始状态、ledger和评估文件，复制时逐字节核验，不改写任何历史字段。B记录本修复包的完整源码指纹，仍使用v2固定实验配置。比较只允许已固定的A来源与修复B来源不同；初始模型、优化器、CPU/CUDA RNG、环境、配置和实际训练/评估输入摘要继续严格相等。报告明确 `cross_repair_version_pair=true`、`sources_byte_identical=false`，不伪装两支源码逐字节相同。
++
++## 服务器目录
++
++项目和上传位置均为 `/root/autodl-tmp/WatermarkNN/`。假定原v2源码与运行目录为：
++
++```text
++/root/autodl-tmp/WatermarkNN/src_stage3_paired_ablation_20260917_v2
++/root/autodl-tmp/WatermarkNN/runs/stage3_paired_ablation_20260917_v2
++```
++
++实际不同则人工明确替换 `--old-source`、`--old-pair`，工具不搜索或按时间挑选。旧B失败目录完全不参与加载、复制或续训。旧v2源码、A和失败B全部保留。
++
++## 1. 上传、校验、解压
++
++Windows PowerShell，替换WatermarkNN实例的SSH信息：
++
++```powershell
++Set-Location D:\research\GitHubBaselines\WatermarkNN
++$RecoveryHost = '替换为WatermarkNN实例SSH主机'
++$RecoveryPort = '替换为SSH端口'
++scp -P $RecoveryPort `
++  .\deliverables\stage3_paired_recovery_20260918_v1.tar.gz `
++  .\deliverables\stage3_paired_recovery_20260918_v1.tar.gz.sha256 `
++  "root@${RecoveryHost}:/root/autodl-tmp/WatermarkNN/"
++```
++
++服务器Bash，使用原v2的Python环境；不要升级依赖：
++
++```bash
++set -euo pipefail
++cd /root/autodl-tmp/WatermarkNN
++sha256sum -c stage3_paired_recovery_20260918_v1.tar.gz.sha256
++mkdir /root/autodl-tmp/WatermarkNN/src_stage3_paired_recovery_20260918_v1
++tar -xzf stage3_paired_recovery_20260918_v1.tar.gz \
++  -C /root/autodl-tmp/WatermarkNN/src_stage3_paired_recovery_20260918_v1 --strip-components=1
++cd /root/autodl-tmp/WatermarkNN/src_stage3_paired_recovery_20260918_v1
++sha256sum -c SHA256SUMS
++export PYTHONDONTWRITEBYTECODE=1
++export CUBLAS_WORKSPACE_CONFIG=:4096:8
++```
++
++## 2. 先运行小型CPU真实更新测试（不启动实验训练）
++
++```bash
++set -euo pipefail
++cd /root/autodl-tmp/WatermarkNN/src_stage3_paired_recovery_20260918_v1
++python -B paired_recovery.py runtime-tests \
++  --out /root/autodl-tmp/WatermarkNN/paired_recovery_20260918_v1_runtime_tests.json
++```
++
++必须两项实际运行成功、0跳过。失败或跳过返回非零并记录原因，不能进入恢复。该步骤只做明确授权的合成张量测试，不读取真实训练数据或模型。结果文件已存在时拒绝覆盖。
++
++## 3. 只读核验 A（单独命令，不训练）
++
++```bash
++set -euo pipefail
++cd /root/autodl-tmp/WatermarkNN/src_stage3_paired_recovery_20260918_v1
++python -B paired_recovery.py verify-a \
++  --old-source /root/autodl-tmp/WatermarkNN/src_stage3_paired_ablation_20260917_v2 \
++  --old-pair /root/autodl-tmp/WatermarkNN/runs/stage3_paired_ablation_20260917_v2 \
++  --out /root/autodl-tmp/WatermarkNN/paired_recovery_20260918_v1_A_audit.json
++```
++
++检查旧源码为固定v2包、预检成功标记、A训练/评估成功标记及其全部文件哈希、输入文件字节、A固定配置/父模型、初始模型摘要、空优化器状态、RNG与环境记录、120轮日志/预算、60,000次更新trace、每轮50,000普通索引完整排列、实际水印索引/标签/配额、实际呈现次数、评估输入trace和29,200次评估预算。未知额外A文件不忽略，停止人工审阅。
++
++这是只读历史核验，报告写在旧目录之外。不会重新执行A模型或重建历史增强张量；输入tensor哈希以已有已验收记录为证据，后续B须在每次更新前实际匹配。A状态不完整、源版本不符、任一哈希/预算/记录异常都停止，不能自动重训A。到此才可确认A是否可复用，不能仅依据服务器曾进入B就宣称A成功。
++
++## 4. 准备全新恢复目录（仍不启动 B）
++
++```bash
++set -euo pipefail
++cd /root/autodl-tmp/WatermarkNN/src_stage3_paired_recovery_20260918_v1
++python -B paired_recovery.py prepare \
++  --old-source /root/autodl-tmp/WatermarkNN/src_stage3_paired_ablation_20260917_v2 \
++  --old-pair /root/autodl-tmp/WatermarkNN/runs/stage3_paired_ablation_20260917_v2 \
++  --runtime-receipt /root/autodl-tmp/WatermarkNN/paired_recovery_20260918_v1_runtime_tests.json \
++  --out /root/autodl-tmp/WatermarkNN/runs/stage3_paired_recovery_20260918_v1
++```
++
++再次完整核验A和运行时测试门禁；逐字节复制A产物、原预检文件及清单到全新目录，并写 `recovery.json`。不复制失败B，不改旧元数据。需要容纳A checkpoint、trace及评估文件的额外空间。目录已存在即拒绝；复制中断不得把不完整目录当作成功，也不自动删除。
++
++## 5. 用户确认前置步骤成功后，手动启动全新 B
++
++```bash
++set -euo pipefail
++cd /root/autodl-tmp/WatermarkNN/src_stage3_paired_recovery_20260918_v1
++python -B paired_recovery.py train-b \
++  --out /root/autodl-tmp/WatermarkNN/runs/stage3_paired_recovery_20260918_v1
++python -B paired_recovery.py evaluate-b \
++  --out /root/autodl-tmp/WatermarkNN/runs/stage3_paired_recovery_20260918_v1
++python -B paired_recovery.py compare \
++  --out /root/autodl-tmp/WatermarkNN/runs/stage3_paired_recovery_20260918_v1
++```
++
++B从固定阶段二SHA256 `96550c7d3ee823d926ea907a9b82eb3c26f025b6d4c1ceca62f8dd5d5d13c905`重新加载，新建空状态SGD，执行原120轮配置。绝不从失败B部分模型或步骤恢复。先比较A/B初始模型、优化器、RNG和环境（只显式允许源码修复差异），每步在更新前核对A的实际输入摘要。恢复入口不提供all或训练A；失败不自动重跑。
++
++原v2输入路径/manifest/模型校验、评估判定、train/query开发集说明及预算保持不变。成功的新B增加6,000,000普通呈现和120,000水印呈现；与复用A的有效配对预算为12,000,000和240,000。失败B的尝试仍保留在旧目录，不能声称整个历史只消耗上述预算；失败尝试不混入新配对结果。有效A/B评估前向合计58,400，恢复只新增B的29,200。
++
++## 验证状态与产物
++
++包内 `TEST_RESULTS.txt` 是实际本地测试记录；本地缺torch时CPU真实更新测试明确跳过，不声称已验证损失/更新运行时等价。服务器必须先运行第2步。`FILE_LIST.txt`、`RECOVERY_CONTRACT.json`、`SOURCE_CHANGES.diff`给出文件清单、精确兼容边界和差异。原包校验保持不变。
++
++服务器A实际完成文件尚未在本地核验；本地没有服务器A/B运行产物，未执行服务器CPU测试、CUDA预检、A审计、新B训练或评估。若服务器审计不能严谨证明A完整可复用，流程停止并报告具体字段/文件阻碍，不安排重训。
++
++最终比较输出在新目录 `comparison/`，保留原位置/身份/普通准确率评估及显式跨修复版本溯源。train池采用确定性评估预处理，query仍为已使用开发集；单次条件配对不宣称统计显著性、完整方法优越性或区域隔离效果。

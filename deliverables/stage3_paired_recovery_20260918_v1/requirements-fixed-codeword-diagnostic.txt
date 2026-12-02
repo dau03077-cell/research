@@ -1,0 +1,6 @@
+# Prefer the existing working AutoDL environment; do not blindly upgrade it.
+# Python >= 3.10. Exact installed versions are recorded by preflight.
+torch>=2.0,<3
+torchvision>=0.15,<1
+numpy>=1.24,<3
+Pillow>=9,<13

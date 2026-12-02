@@ -1,0 +1,4 @@
+All 192 identity-position observations (3 current stages plus historical stage3) recomputed from top-1; saved histograms, position accuracy, majority codes and Hamming distances agree.
+All 360 epoch quotas independently recomputed with shipped scheduler: exact match to ledger and training log; finite losses and fixed margin configuration; checkpoint file SHA256, ledger/evaluation/source hashes and actual stage2/3 parent links agree.
+Expected codewords agree across stage evaluations, each identity ledger and deterministic protocol derivation (seed314159, original M0). Original dataset manifest/images/labels are not present locally; server preflight records are not a fresh local data audit.
+All 55 evidence file hashes unchanged after analysis. No model deserialization, forward, training or image generation.
